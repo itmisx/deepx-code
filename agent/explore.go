@@ -165,9 +165,9 @@ func runExplore(ctx context.Context, in exploreInput) (string, error) {
 		}
 
 		roundProgress := false
-		for _, tc := range toolCalls {
-			// 以 plan 模式执行:工具表已只含只读工具,这里再加一道 plan 硬拦兜底(issue #108 同款)。
-			result := executeTool(tc, AgentMode_Plan, &lastFile)
+
+		// commitResult 是单个调用的收尾出口,只在主 goroutine 调(并行段 join 完再逐个调)。
+		commitResult := func(tc ToolCall, result tools.ToolResult) {
 			if result.Success {
 				roundProgress = true
 			}
@@ -177,6 +177,31 @@ func runExplore(ctx context.Context, in exploreInput) (string, error) {
 				Name:       tc.Function.Name,
 				Content:    result.Output,
 			})
+		}
+
+		// 按段执行(issue #243):连续的只读安全调用并成一段并发跑,其余逐个串行。
+		// 探索是并行收益最大的地方 —— 工具表就是 exploreToolNames 那批只读搜索/读取,
+		// 系统提示词(见下方 exploreSystemPrompt)本来就在催模型"一次发多个搜索/读取调用",
+		// 于是整轮通常整个落进同一个并行段,总耗时从"各次之和"降到"最慢的那次"。
+		// ch 传 nil:子 agent 中间过程对 UI 不可见(见 subagent.go 顶部说明),不发工具事件。
+		for _, grp := range planToolGroups(toolCalls, AgentMode_Plan) {
+			if len(grp) > 1 {
+				batch := make([]ToolCall, len(grp))
+				for i, idx := range grp {
+					batch[i] = toolCalls[idx]
+				}
+				results := runToolsConcurrent(batch, AgentMode_Plan, nil)
+				for i, tc := range batch {
+					noteLastFile(tc, &lastFile) // 并发时 executeTool 拿的是 nil,这里按原顺序补记
+					commitResult(tc, results[i])
+				}
+				continue
+			}
+			// 单调用段:以 plan 模式执行,工具表已只含只读工具,这里再加一道 plan 硬拦兜底
+			// (issue #108 同款)。lastFile 原样传进去,**读**侧(Update 漏 path 时的回填,
+			// issue #81)保持可用 —— 只有并行段才需要把它降级成"事后补记"。
+			tc := toolCalls[grp[0]]
+			commitResult(tc, executeTool(tc, AgentMode_Plan, &lastFile))
 		}
 
 		if roundProgress {

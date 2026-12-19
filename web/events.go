@@ -22,7 +22,15 @@ type Event struct {
 	Text string `json:"text,omitempty"`
 
 	// tool_call / tool_result
+	//
+	// ID 是**前端视图 id**(hub 自增,见 hub.toolSeq),前端拿它当 DOM key。
+	// CallID 是 agent 侧该调用的 tool_call id,只用于把 tool_result 配回 tool_call ——
+	// 一轮里的只读调用会并发执行(issue #243),N 条 tool_call 会在任何 tool_result 之前
+	// 先发完,再按"最近一个同名 running"配对就会串位置。两者不能合并:tool_call id 在供应商
+	// 不给 id 时是按轮合成的(call_0/call_1,见 streamAttempt),**跨轮会重复**,当不了
+	// 会话级的视图 key。
 	ID      string `json:"id,omitempty"`
+	CallID  string `json:"callId,omitempty"`
 	Name    string `json:"name,omitempty"`
 	Args    string `json:"args,omitempty"`
 	Output  string `json:"output,omitempty"`
@@ -87,10 +95,10 @@ func ToWebEvent(msg tea.Msg) (Event, bool) {
 	case agent.ReasoningTokenMsg:
 		return Event{Kind: "reasoning_token", Text: string(m)}, true
 	case agent.ToolCallStartMsg:
-		return Event{Kind: "tool_call", Name: m.Name, Args: m.Args}, true
+		return Event{Kind: "tool_call", CallID: m.ID, Name: m.Name, Args: m.Args}, true
 	case agent.ToolCallResultMsg:
 		ok := m.Success
-		return Event{Kind: "tool_result", Name: m.Name, Output: m.Output, Success: &ok}, true
+		return Event{Kind: "tool_result", CallID: m.ID, Name: m.Name, Output: m.Output, Success: &ok}, true
 	case agent.ModelSwitchMsg:
 		return Event{Kind: "model_switch", Role: m.Role, ModelID: m.ModelID, Reason: m.Reason}, true
 	case agent.PlanCreatedMsg:

@@ -768,16 +768,23 @@ createApp({
           this.status = 'tool';
           break;
         case 'tool_result': {
-          const t = this.toolCalls.find((x) => x.id === ev.id) ||
+          // 配对一律 **id 优先**:服务端已把 tool_result 的 id 回填成对应 tool_call 的视图 id
+          // (见 hub.apply)。一轮里连续的只读调用会并发执行,N 条 tool_call 先发完、结果乱序
+          // 回来,再按"最近一个同名 running"兜底就会串位置(几个 Read 一起跑尤其典型)。
+          // 名字兜底只留给**不带 id** 的事件,不能和 id 匹配写在同一个 find 条件里 ——
+          // 那样 reverse().find 会先撞上同名的另一条 running,id 匹配压根轮不到。
+          const byId = (xs, extra) => (ev.id ? xs.find((x) => x.id === ev.id && extra(x)) : undefined);
+          const t = byId(this.toolCalls, () => true) ||
             [...this.toolCalls].reverse().find((x) => x.name === ev.name && x.status === 'running');
           if (t) {
             t.status = ev.success ? 'done' : 'failed';
             t.output = ev.output || '';
           }
-          // 同步对话流里的工具条(同样的配对:id 优先,否则同名 running 兜底)。
-          const mt = [...this.messages].reverse().find(
-            (x) => x.role === 'tool' && (x.id === ev.id || (x.name === ev.name && x.status === 'running'))
-          );
+          // 同步对话流里的工具条(同样的配对规则)。
+          const mt = byId(this.messages, (x) => x.role === 'tool') ||
+            [...this.messages].reverse().find(
+              (x) => x.role === 'tool' && x.name === ev.name && x.status === 'running'
+            );
           if (mt) {
             mt.status = ev.success ? 'done' : 'failed';
             mt.output = ev.output || '';

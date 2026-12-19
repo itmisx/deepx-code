@@ -54,8 +54,13 @@ var (
 	systemBarColor    = lipgloss.Color("242") // 中灰
 	thinkingBarColor  = lipgloss.Color("240") // 暗灰,思考内容最弱视觉权重
 
-	// 用户回合做成"气泡":深底 + 白字 + 亮青块条,延续"用户=蓝"的语义,跟左对齐的 assistant/tools 错开。
-	userBubbleBg  = lipgloss.Color("24")  // 深钢蓝底
+	// 用户回合做成"气泡":面板底 + 白字 + 亮青块条,延续"用户=蓝"的语义,跟左对齐的 assistant/tools 错开。
+	//
+	// 底色取中性深灰而非蓝 —— 整片 72~120 列的彩色实心块视觉重量太大,一句短消息也来一下会很闹。
+	// 236 是本 UI 里已确立的"面板底"(review 确认框 / AskUser 选项选中态都用它,见 view.go),
+	// 复用它读起来是"一块面板"而不是"一片染色",也不引入新颜色。
+	// "用户=蓝"的语义交给左边那根 userBubbleBar 承担,不靠底色。
+	userBubbleBg  = lipgloss.Color("236") // 面板深灰底(与 review / AskUser 选中态同色)
 	userBubbleFg  = lipgloss.Color("231") // 白字
 	userBubbleBar = lipgloss.Color("51")  // 亮青块条
 
@@ -95,7 +100,7 @@ func applyTheme(dark bool) bool {
 		toolsBarColor = lipgloss.Color("215")
 		systemBarColor = lipgloss.Color("242")
 		thinkingBarColor = lipgloss.Color("240")
-		userBubbleBg = lipgloss.Color("24")
+		userBubbleBg = lipgloss.Color("236")
 		userBubbleFg = lipgloss.Color("231")
 		userBubbleBar = lipgloss.Color("51")
 		spinnerColor = lipgloss.Color("99")
@@ -216,8 +221,12 @@ func renderUserBubble(text string, viewportW int) string {
 	if boxW < 1 {
 		boxW = 1
 	}
-	// 暂时去掉钢蓝色底(userBubbleBg),只保留左色条 + 白字 + 按宽换行,避免整片底色显乱。
+	// 底色一度被关掉(34fe398,理由"避免整片底色显乱")。那个"乱"的成因是二次折行把行尾补白
+	// 顶到新行、打散补白 —— 没底色时看不见,铺上底色就是右边缘参差 + 条纹。该 bug 已在
+	// afdabbf 定位并由 user_bubble_test 钉死(见下方关于 ansi.Wrap 的告诫),底色遂恢复。
+	// **改这个函数前先跑 user_bubble_test**:等宽不变量一旦破,底色会立刻把它变成肉眼可见的缺陷。
 	box := lipgloss.NewStyle().
+		Background(userBubbleBg).
 		Foreground(userBubbleFg).
 		Width(boxW).
 		Padding(0, 1)

@@ -92,7 +92,13 @@ type Hub struct {
 
 	openAssistant int // 当前正在流式的 assistant 消息下标;-1 表示没有
 	openThinking  int // 当前正在流式的 thinking 消息下标;-1 表示没有
-	toolSeq       int // 工具调用 ID 自增
+	toolSeq       int // 工具调用 ID 自增(前端视图 id)
+	// callToView 把 agent 的 tool_call id 映射到上面那个视图 id,用于给 tool_result 配对。
+	// 一轮里的只读调用并发执行(issue #243)→ N 条 tool_call 先发完、结果后到且顺序不定,
+	// 不能再按"最近一个同名 running"配。不需要按轮清理:同名 call id 只在供应商不给 id 时
+	// 按轮合成(call_0/call_1),而第 N 轮的结果必定早于第 N+1 轮的 tool_call,
+	// 于是"开始时覆盖写"天然就是正确的 —— 永远指向最新那一轮。
+	callToView map[string]string
 }
 
 // NewHub 创建 Hub。flashModel/proModel/workspace/lang 是初始展示信息(lang 后续可由 lang 事件更新)。
@@ -250,6 +256,12 @@ func (h *Hub) apply(ev Event) Event {
 		h.toolSeq++
 		id := strconv.Itoa(h.toolSeq)
 		ev.ID = id
+		if ev.CallID != "" {
+			if h.callToView == nil {
+				h.callToView = map[string]string{}
+			}
+			h.callToView[ev.CallID] = id
+		}
 		h.snap.ToolCalls = append(h.snap.ToolCalls, ToolCallView{
 			ID: id, Name: ev.Name, Args: ev.Args, Status: "running",
 		})
@@ -261,31 +273,48 @@ func (h *Hub) apply(ev Event) Event {
 		h.openThinking = -1
 
 	case "tool_result":
-		// 配对到最近一个同名 running 工具。
-		for i := len(h.snap.ToolCalls) - 1; i >= 0; i-- {
-			tc := &h.snap.ToolCalls[i]
-			if tc.Name == ev.Name && tc.Status == "running" {
-				if ev.Success != nil && *ev.Success {
-					tc.Status = "done"
-				} else {
-					tc.Status = "failed"
+		// 优先按 agent 的 tool_call id 配对 —— 并发执行下这是唯一可靠的配对键。
+		// 拿不到(空 CallID,或该 id 没登记过)才退回"最近一个同名 running",
+		// 保住不带 id 的旧事件源(以及重放历史快照)仍能正确渲染。
+		viewID := h.callToView[ev.CallID]
+		matched := false
+		if viewID != "" {
+			for i := range h.snap.ToolCalls {
+				if h.snap.ToolCalls[i].ID == viewID {
+					setToolStatus(&h.snap.ToolCalls[i].Status, &h.snap.ToolCalls[i].Output, ev)
+					ev.ID = viewID
+					matched = true
+					break
 				}
-				tc.Output = ev.Output
-				ev.ID = tc.ID
-				break
 			}
 		}
-		// 同步对话流里的工具条。
-		for i := len(h.snap.Messages) - 1; i >= 0; i-- {
-			m := &h.snap.Messages[i]
-			if m.Role == "tool" && m.Status == "running" && m.Name == ev.Name {
-				if ev.Success != nil && *ev.Success {
-					m.Status = "done"
-				} else {
-					m.Status = "failed"
+		if !matched {
+			for i := len(h.snap.ToolCalls) - 1; i >= 0; i-- {
+				tc := &h.snap.ToolCalls[i]
+				if tc.Name == ev.Name && tc.Status == "running" {
+					setToolStatus(&tc.Status, &tc.Output, ev)
+					ev.ID = tc.ID
+					viewID = tc.ID
+					break
 				}
-				m.Output = ev.Output
-				break
+			}
+		}
+		// 同步对话流里的工具条(同一个视图 id)。
+		if viewID != "" {
+			for i := range h.snap.Messages {
+				m := &h.snap.Messages[i]
+				if m.Role == "tool" && m.ID == viewID {
+					setToolStatus(&m.Status, &m.Output, ev)
+					break
+				}
+			}
+		} else {
+			for i := len(h.snap.Messages) - 1; i >= 0; i-- {
+				m := &h.snap.Messages[i]
+				if m.Role == "tool" && m.Status == "running" && m.Name == ev.Name {
+					setToolStatus(&m.Status, &m.Output, ev)
+					break
+				}
 			}
 		}
 
@@ -425,4 +454,16 @@ func (h *Hub) apply(ev Event) Event {
 		h.openAssistant = -1
 	}
 	return ev
+}
+
+// setToolStatus 按 tool_result 事件写回一条工具条的状态与输出。
+// 抽出来是因为 ToolCallView 和对话流里的 Message 各存一份同样的状态,配对成功后
+// 两边要写一样的东西(并发配对改成按 id 之后,这段重复了四处)。
+func setToolStatus(status, output *string, ev Event) {
+	if ev.Success != nil && *ev.Success {
+		*status = "done"
+	} else {
+		*status = "failed"
+	}
+	*output = ev.Output
 }

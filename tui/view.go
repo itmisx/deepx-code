@@ -563,8 +563,8 @@ func (m model) statusFooterLine(_ int) string {
 	}
 	statusWord := lipgloss.NewStyle().Foreground(statusColor(m.status)).Bold(true).Render(T("footer." + m.status))
 	left := head + " " + statusWord + dim(" · "+formatElapsed(time.Since(m.turnStartedAt)))
-	if m.activeTool != "" {
-		left += dim(" · " + m.activeTool)
+	if label := m.activeToolLabel(); label != "" {
+		left += dim(" · " + label)
 	}
 	// API 退避重试中:状态行实时显示「重试 N/10」,醒目色(对标 Claude Code 的 attempt 计数)。
 	if m.retryNotice != "" {

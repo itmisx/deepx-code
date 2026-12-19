@@ -94,12 +94,18 @@ type RetryNoticeMsg struct {
 	Delay   time.Duration // 本次退避等待时长
 	Reason  string        // 触发原因,如 "HTTP 429" / 网络错误
 }
+// ToolCallStartMsg / ToolCallResultMsg 必须带 ID(= 该调用的 ToolCallID):一轮里的
+// 只读调用会并发执行(见 parallel_tools.go),N 条 start 会在任何 result 之前先发完,
+// UI 侧再靠"最近一个同名 running"去配对结果就会串位置(两个并发 Read 尤其典型)。
+// ID 是 UI 唯一可靠的配对键 —— web/hub.go 与 tui 都按它配。
 type ToolCallStartMsg struct { // 即将调用工具
+	ID       string
 	Name     string
 	Args     string
 	ReviewCh chan bool // review 模式下的审核通道,nil = 无需审核
 }
 type ToolCallResultMsg struct { // 工具调用返回
+	ID      string
 	Name    string
 	Output  string
 	Success bool
@@ -275,11 +281,37 @@ func (m ChatMessage) MarshalJSON() ([]byte, error) {
 	return json.Marshal(w)
 }
 
+// ToolCall 身兼两职:流式响应的入站增量载体,以及历史里 assistant.tool_calls 的内存表示。
+//
+// Index 只对入站有意义 —— 流式分片按它归并(见 toolBuf),收尾按它升序拼装。出站绝不能带:
+// OpenAI 的 assistant.tool_calls 规范里没有 index 字段,而历史里第二个及之后的调用 Index>0
+// (部分第三方/自建 base_url 池子的 index 从 1 起,见 issue #59,那里连单调用都带),发出去会被
+// 严格校验的 OpenAI 兼容后端(vLLM / 各类网关)判为多余字段直接 400。更要命的是这条 assistant
+// 消息一旦入历史就每轮重发,会话从此永久 400 且不可自愈 —— 与 issue #201 的坏 arguments 同构。
+// 所以出站形态在序列化层定死(见 MarshalJSON),而不是靠三条产出路径各自自觉。
 type ToolCall struct {
-	ID       string       `json:"id"`
-	Type     string       `json:"type"`
+	ID   string `json:"id"`
+	Type string `json:"type"`
+	// 入站专用:只参与流式分片归并,不出现在出站请求体里。
 	Index    int          `json:"index,omitempty"`
 	Function ToolCallFunc `json:"function"`
+}
+
+// MarshalJSON 按 OpenAI 规范输出 assistant.tool_calls 元素:只有 id/type/function,剥掉 index。
+//
+// 这里是**全覆盖的收口**:ToolCall 的唯一 JSON 出站路径就是 ChatMessage.MarshalJSON
+// (历史只以 gob 持久化,JSONL 明文日志走 session.Entry),所以主 agent(llm.go)、子 agent
+// (subagent.go)、Explore(explore.go)三条各写各的产出路径,以及**已经把 index 存进 gob 的
+// 存量会话**,都在发请求那一刻被统一剥干净 —— 和 repairToolCallArgs「出站修复才能救活存盘
+// 会话」是同一条原则。纯函数、确定性:同样的历史永远序列化成同样字节,前缀缓存不受影响。
+func (tc ToolCall) MarshalJSON() ([]byte, error) {
+	// wire 是独立类型,不会递归回本方法。
+	type wire struct {
+		ID       string       `json:"id"`
+		Type     string       `json:"type"`
+		Function ToolCallFunc `json:"function"`
+	}
+	return json.Marshal(wire{ID: tc.ID, Type: tc.Type, Function: tc.Function})
 }
 
 type ToolCallFunc struct {
@@ -529,6 +561,8 @@ func coreSystemPrompt(workspace, skillCatalog string) string {
 # 工具使用
 - 改代码前先 inspect 相关文件、理解上下文,改动最小化。编辑时保持现有风格,不顺手做不相关的重构,默认保持向后兼容(除非用户明确要求)。
 - 查代码符号(函数/类型/方法)的定义、调用关系、实现者、继承请优先用 CodeGraph工具(更准、不误命中注释/字符串)。
+- 要读多个文件 / 查多处代码时,**在同一条消息里一次性发出多个只读调用**(Read / Grep / Glob / List / Tree / CodeGraph / Search / Fetch):它们会并发执行,总耗时按最慢的那个算。一个一个来回问既慢又白等。
+- 但 Write / Update / Bash 这类写操作是逐个顺序执行的,而且一条消息里只读调用**一旦被写操作隔开就各自退化成串行**(顺序严格按你给的来,不会被重排)。所以批量读取尽量自己凑成一批,别和写操作夹着发。
 - 需要用户在**有限、明确的选项**里做选择或拍板时(需求确认、技术选型、A/B 方案、是否包含某功能等),**必须调用 AskUser 工具弹窗让用户勾选**,可一次问多道;不要把选项写成文字列表让用户敲字回复。开放性、需要自由表达的问题才用文字提问。
 - 用户表达**持久性**偏好/约定时(「以后都…」「记住…」「不要再…」「我习惯…」「这个项目用…」),调用 **Remember** 工具写入 AGENTS.md(跨项目的习惯=global,本仓库的约定=project),长期生效;一次性指令不要记。
 
@@ -879,19 +913,62 @@ func StartStream(
 			// pendingImageInjects:本轮被 redirect 的 OCR(视觉模型 + 真实外部图)对应的图片路径,
 			// 在 tc 循环收尾处统一追加成带图 user 消息,让模型下一轮直接看图(见 case "OCR",issue #194)。
 			var pendingImageInjects []string
-			for _, tc := range toolCalls {
+
+			// commitToolResult 是"一个工具调用收尾"的唯一出口:串行路径和并行段 join 之后
+			// 都走它 —— 更新无进展断路器、通知 UI、把结果按 clampTurnToolOutput 收口后入历史。
+			// **只在主 goroutine 调用**(并行段是 join 完再逐个调),所以 roundProgress /
+			// turnToolBytes / convo 这三个共享状态全程单线程,不需要任何锁。
+			commitToolResult := func(tc ToolCall, result tools.ToolResult) {
+				if result.Success {
+					roundProgress = true
+				}
+				ch <- ToolCallResultMsg{
+					ID:      tc.ID,
+					Name:    tc.Function.Name,
+					Output:  result.Output,
+					Success: result.Success,
+				}
+				convo = append(convo, ChatMessage{
+					Role:       "tool",
+					ToolCallID: tc.ID,
+					Name:       tc.Function.Name,
+					// 本轮合计上限:单条已被 clampToolOutput 限到 96KB,这里再按「本轮所有工具结果合计」收口,
+					// 防止一轮并发多条把上下文顶爆(issue #135)。只截入历史的内容,UI(上方 ToolCallResultMsg)仍展示完整结果。
+					Content: clampTurnToolOutput(tc.Function.Name, result.Output, &turnToolBytes),
+				})
+			}
+
+			// 按段执行(issue #243):连续的只读安全调用并成一段并发跑,其余逐个串行。
+			// 分段严格保序,结果按原 toolCalls 顺序入 convo —— 与全串行逐字节一致,不动前缀缓存。
+			for _, grp := range planToolGroups(toolCalls, mode) {
+				if len(grp) > 1 {
+					batch := make([]ToolCall, len(grp))
+					for i, idx := range grp {
+						batch[i] = toolCalls[idx]
+					}
+					results := runToolsConcurrent(batch, mode, ch)
+					// join 之后串行收尾:lastFile 按原调用顺序补记(并发时 executeTool 拿的是 nil),
+					// 结果也按原顺序入历史。单调用段不走这里,照旧把 &lastFile 传进 executeTool,
+					// 于是"Update 漏 path 用 lastFile 回填"(issue #81)那条**读**侧逻辑不受影响。
+					for i, tc := range batch {
+						noteLastFile(tc, &lastFile)
+						commitToolResult(tc, results[i])
+					}
+					continue
+				}
+				tc := toolCalls[grp[0]]
 				// review 模式:对 Write/Update/Bash 发起审核。
 				// Workflow(run) 无论何种模式都强制确认:它会执行模型生成的脚本(进而派子 agent)。
 				var reviewCh chan bool
 				if (mode == AgentMode_Review && isReviewable(tc.Function.Name)) || isWorkflowRun(tc) {
 					reviewCh = make(chan bool, 1)
 				}
-				ch <- ToolCallStartMsg{Name: tc.Function.Name, Args: tc.Function.Arguments, ReviewCh: reviewCh}
+				ch <- ToolCallStartMsg{ID: tc.ID, Name: tc.Function.Name, Args: tc.Function.Arguments, ReviewCh: reviewCh}
 				if reviewCh != nil {
 					select {
 					case approved := <-reviewCh:
 						if !approved {
-							ch <- ToolCallResultMsg{Name: tc.Function.Name, Output: "操作已被用户拒绝 (review 模式)", Success: false}
+							ch <- ToolCallResultMsg{ID: tc.ID, Name: tc.Function.Name, Output: "操作已被用户拒绝 (review 模式)", Success: false}
 							convo = append(convo, ChatMessage{
 								Role:       "tool",
 								ToolCallID: tc.ID,
@@ -1111,22 +1188,7 @@ func StartStream(
 					result = executeTool(tc, mode, &lastFile)
 				}
 
-				if result.Success {
-					roundProgress = true
-				}
-				ch <- ToolCallResultMsg{
-					Name:    tc.Function.Name,
-					Output:  result.Output,
-					Success: result.Success,
-				}
-				convo = append(convo, ChatMessage{
-					Role:       "tool",
-					ToolCallID: tc.ID,
-					Name:       tc.Function.Name,
-					// 本轮合计上限:单条已被 clampToolOutput 限到 96KB,这里再按「本轮所有工具结果合计」收口,
-					// 防止一轮并发多条把上下文顶爆(issue #135)。只截入历史的内容,UI(上方 ToolCallResultMsg)仍展示完整结果。
-					Content: clampTurnToolOutput(tc.Function.Name, result.Output, &turnToolBytes),
-				})
+				commitToolResult(tc, result)
 			}
 			// 视觉模型下被 redirect 的 OCR：把对应图片作为独立 user 消息追加进对话（带 ImagePaths，
 			// renderConvoImages 下一轮按当轮模型能力渲染成 base64 / 路径+OCR，切模型也安全）。
@@ -1666,6 +1728,35 @@ func blockedInPlan(name string) bool {
 //   - List/Tree:path 是目录
 var fileToolNames = map[string]bool{"Read": true, "Write": true, "Update": true}
 
+// noteLastFilePath 是"记录 lastFile"这条规则的唯一实现:只有 fileToolNames 里的工具、
+// 且 path 非空才记。executeTool(串行路径)和 noteLastFile(并行段 join 后补记)都走它,
+// 免得两边各写一份、哪天规则改了只改一处。
+func noteLastFilePath(name, path string, lastFile *string) {
+	if lastFile == nil {
+		return
+	}
+	if p := strings.TrimSpace(path); p != "" && fileToolNames[name] {
+		*lastFile = p
+	}
+}
+
+// noteLastFile 给并行段补记 lastFile。并行执行时 executeTool 拿到的是 nil lastFile
+// (并发写同一个指针既是 data race,"最后一个"在并发下也没有确定答案),所以改为在 join
+// 之后、由调用方按**原调用顺序**逐个补记 —— 结果与串行执行完全一致。
+//
+// 只对 fileToolNames 里的工具解析参数;并行 allowlist 里符合的只有 Read,其余调用是 no-op。
+func noteLastFile(tc ToolCall, lastFile *string) {
+	if lastFile == nil || !fileToolNames[tc.Function.Name] {
+		return
+	}
+	args, err := tools.ParseArgs(tc.Function.Arguments)
+	if err != nil {
+		return
+	}
+	p, _ := args["path"].(string)
+	noteLastFilePath(tc.Function.Name, p, lastFile)
+}
+
 // executeTool 执行单个工具调用。lastFile(可空)跟踪"最近操作的文件路径":
 // 部分模型把 Update 的 path 排在参数最后、偶尔整段漏掉(issue #81),导致第一次 Update 因
 // "path 参数为空"失败、再重试才成。此时用 lastFile 兜底回填 path —— 只对 Update 生效
@@ -1701,11 +1792,10 @@ func executeTool(tc ToolCall, mode AgentMode, lastFile *string) tools.ToolResult
 	// 最近文件兜底(issue #81):Update 的 path 为空时,用 lastFile 回填;否则记录本次的 path。
 	if lastFile != nil {
 		p, _ := args["path"].(string)
-		switch {
-		case strings.TrimSpace(p) == "" && t.Name == "Update" && *lastFile != "":
+		if strings.TrimSpace(p) == "" && t.Name == "Update" && *lastFile != "" {
 			args["path"] = *lastFile
-		case strings.TrimSpace(p) != "" && fileToolNames[t.Name]:
-			*lastFile = strings.TrimSpace(p)
+		} else {
+			noteLastFilePath(t.Name, p, lastFile)
 		}
 	}
 	// 纵深防御:Executor 为 nil 的工具(SwitchModel / CreatePlan 等)预期在主/子 agent

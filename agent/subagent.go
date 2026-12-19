@@ -282,7 +282,37 @@ func runSubAgent(ctx context.Context, in subAgentInput) subAgentResult {
 		// 不会卡死。这种「截断处恰好在工具调用中」的情况罕见。
 		roundProgress := false
 		structured := "" // 本轮若调用了 structured_output,捕获其 arguments 作为结构化结果
-		for _, tc := range toolCalls {
+
+		// commitResult 是单个调用的收尾出口,只在主 goroutine 调(并行段 join 完再逐个调)。
+		commitResult := func(tc ToolCall, result tools.ToolResult) {
+			if result.Success {
+				roundProgress = true
+			}
+			convo = append(convo, ChatMessage{
+				Role:       "tool",
+				ToolCallID: tc.ID,
+				Name:       tc.Function.Name,
+				Content:    result.Output,
+			})
+		}
+
+		// 按段执行(issue #243):连续的只读安全调用并成一段并发跑,其余逐个串行。
+		// 子 agent 跑的是真实读写工具(Mode 透传),所以 Write/Update/Bash 一律落在单调用段。
+		// ch 传 nil:子 agent 中间过程对 UI 不可见(见本文件顶部说明),不发工具事件。
+		for _, grp := range planToolGroups(toolCalls, in.Mode) {
+			if len(grp) > 1 {
+				batch := make([]ToolCall, len(grp))
+				for i, idx := range grp {
+					batch[i] = toolCalls[idx]
+				}
+				results := runToolsConcurrent(batch, in.Mode, nil)
+				for i, tc := range batch {
+					noteLastFile(tc, &lastFile) // 并发时 executeTool 拿的是 nil,这里按原顺序补记
+					commitResult(tc, results[i])
+				}
+				continue
+			}
+			tc := toolCalls[grp[0]]
 			var result tools.ToolResult
 			switch tc.Function.Name {
 			case "structured_output":
@@ -296,15 +326,7 @@ func runSubAgent(ctx context.Context, in subAgentInput) subAgentResult {
 			default:
 				result = executeTool(tc, in.Mode, &lastFile)
 			}
-			if result.Success {
-				roundProgress = true
-			}
-			convo = append(convo, ChatMessage{
-				Role:       "tool",
-				ToolCallID: tc.ID,
-				Name:       tc.Function.Name,
-				Content:    result.Output,
-			})
+			commitResult(tc, result)
 		}
 
 		// 调用了 structured_output → 拿到结构化结果即终止(结果是合法 JSON,无需解析正文)。

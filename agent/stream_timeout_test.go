@@ -68,25 +68,32 @@ func callStream(ctx context.Context, baseURL string, ch chan tea.Msg) error {
 func TestStreamIdleTimeoutFires(t *testing.T) {
 	withIdleTimeout(t, 200*time.Millisecond)
 
-	var hits int32
+	var hits atomic.Int32
 	url := sseServer(t, func(w http.ResponseWriter, flush func(), done <-chan struct{}) {
-		atomic.AddInt32(&hits, 1)
+		hits.Add(1)
 		<-done // 头已发,之后一个字节都不给
 	})
 
 	ch := make(chan tea.Msg, 64)
-	var notices int32
+	var notices atomic.Int32
+	drained := make(chan struct{})
 	go func() {
+		defer close(drained)
 		for msg := range ch {
 			if _, ok := msg.(RetryNoticeMsg); ok {
-				atomic.AddInt32(&notices, 1)
+				notices.Add(1)
 			}
 		}
 	}()
 
 	err := callStream(context.Background(), url, ch)
+	// 关掉 ch 并等计数协程收摊再断言 notices。ch 带 64 缓冲,发送方不会被慢消费者拖住,
+	// 所以 callStream 返回时缓冲里可能还积着没数到的消息 —— 不等它读完就断言,
+	// 数到的是个中间值(偶发少几条)。这是个同步点,不只是为了消掉竞态。
+	close(ch)
+	<-drained
 
-	t.Logf("err=%v  端点被请求 %d 次,发出 %d 条重试提示", err, hits, notices)
+	t.Logf("err=%v  端点被请求 %d 次,发出 %d 条重试提示", err, hits.Load(), notices.Load())
 	if err == nil {
 		t.Fatal("❌ 端点不吐数据却没报错 —— 说明仍会无限等待")
 	}
@@ -98,12 +105,12 @@ func TestStreamIdleTimeoutFires(t *testing.T) {
 		t.Errorf("❌ 空闲超时被当成用户取消(context.Canceled)→ 上层会静默吞掉,用户仍然看不到任何提示")
 	}
 	// 首次 + maxIdleRetries 次重试
-	if want := int32(1 + maxIdleRetries); hits != want {
-		t.Errorf("❌ 应尝试 %d 次(首次+%d 次重试),实际 %d 次", want, maxIdleRetries, hits)
+	if want, got := int32(1+maxIdleRetries), hits.Load(); got != want {
+		t.Errorf("❌ 应尝试 %d 次(首次+%d 次重试),实际 %d 次", want, maxIdleRetries, got)
 	}
-	if notices != int32(maxIdleRetries) {
+	if got := notices.Load(); got != int32(maxIdleRetries) {
 		t.Errorf("❌ 每次重试都该发 RetryNoticeMsg 让状态行有提示,期望 %d 条,实际 %d 条",
-			maxIdleRetries, notices)
+			maxIdleRetries, got)
 	}
 }
 
@@ -111,9 +118,9 @@ func TestStreamIdleTimeoutFires(t *testing.T) {
 func TestStreamIdleRetryRecovers(t *testing.T) {
 	withIdleTimeout(t, 200*time.Millisecond)
 
-	var hits int32
+	var hits atomic.Int32
 	url := sseServer(t, func(w http.ResponseWriter, flush func(), done <-chan struct{}) {
-		if atomic.AddInt32(&hits, 1) == 1 {
+		if hits.Add(1) == 1 {
 			<-done // 第一次挂住
 			return
 		}
@@ -131,15 +138,15 @@ func TestStreamIdleRetryRecovers(t *testing.T) {
 		[]ChatMessage{{Role: "user", Content: "hi"}},
 		100, nil, "", "", ch,
 	)
-	t.Logf("content=%q err=%v 端点被请求 %d 次", content, err, hits)
+	t.Logf("content=%q err=%v 端点被请求 %d 次", content, err, hits.Load())
 	if err != nil {
 		t.Errorf("❌ 第二次尝试已正常返回,不该报错: %v", err)
 	}
 	if content != "recovered" {
 		t.Errorf("❌ 重试后应拿到完整内容,实际 %q", content)
 	}
-	if hits != 2 {
-		t.Errorf("❌ 应恰好请求 2 次(首次挂住 + 重试成功),实际 %d 次", hits)
+	if got := hits.Load(); got != 2 {
+		t.Errorf("❌ 应恰好请求 2 次(首次挂住 + 重试成功),实际 %d 次", got)
 	}
 }
 
@@ -148,9 +155,9 @@ func TestStreamIdleRetryRecovers(t *testing.T) {
 func TestStreamIdleNoRetryAfterOutput(t *testing.T) {
 	withIdleTimeout(t, 200*time.Millisecond)
 
-	var hits int32
+	var hits atomic.Int32
 	url := sseServer(t, func(w http.ResponseWriter, flush func(), done <-chan struct{}) {
-		atomic.AddInt32(&hits, 1)
+		hits.Add(1)
 		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"半句话\"}}]}\n\n")
 		flush()
 		<-done // 吐了一半就卡死
@@ -164,12 +171,12 @@ func TestStreamIdleNoRetryAfterOutput(t *testing.T) {
 		[]ChatMessage{{Role: "user", Content: "hi"}},
 		100, nil, "", "", ch,
 	)
-	t.Logf("content=%q err=%v 端点被请求 %d 次", content, err, hits)
+	t.Logf("content=%q err=%v 端点被请求 %d 次", content, err, hits.Load())
 	if !errors.Is(err, errStreamIdle) {
 		t.Errorf("❌ 应报 errStreamIdle,实际 %v", err)
 	}
-	if hits != 1 {
-		t.Errorf("❌ 已吐字后不该重试(会重复吐字),期望请求 1 次,实际 %d 次", hits)
+	if got := hits.Load(); got != 1 {
+		t.Errorf("❌ 已吐字后不该重试(会重复吐字),期望请求 1 次,实际 %d 次", got)
 	}
 	if content != "半句话" {
 		t.Errorf("❌ 已吐的内容应随错误一起返回给上层,实际 %q", content)

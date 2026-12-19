@@ -278,9 +278,13 @@ type model struct {
 	spinner  spinner.Model
 	thinking bool
 
-	// activeTool 是当前正在执行的工具名(ToolCallStart 时置,TokenMsg/流结束时清空)。
-	// 仅用于输入框上方的活动状态行,告诉用户"此刻在跑哪个工具"。
-	activeTool string
+	// runningTools 是此刻正在执行的工具(ToolCallStart 入列,对应 ToolCallResult 出列;
+	// TokenMsg / 流结束时整体清空)。仅用于输入框上方的活动状态行。
+	//
+	// 为什么是个列表而不是单个名字:一轮里连续的只读调用会并发执行(issue #243),
+	// 同时有好几个工具在跑,只记"最后一个开始的"会把并发态显示成单个工具。
+	// 出列按 ID 配 —— 并发下工具名会重复(典型就是几个 Read 一起跑),按名字配不准。
+	runningTools []runningTool
 
 	// retryNotice 是 API 失败退避重试期间状态行显示的提示("重试 N/10 · HTTP 429 · 4s")。
 	// RetryNoticeMsg 时置;请求成功(Token/ReasoningToken/ToolCallStart)或彻底结束(Done/Err)时清空。
@@ -1240,7 +1244,7 @@ func (m model) submitUserInput(input string) (model, tea.Cmd) {
 	m.turnInputChars = sumHistoryChars(m.history)
 	m.turnOutputChars = 0
 	m.turnToolCalls = 0
-	m.activeTool = ""
+	m.runningTools = nil
 
 	m.refreshViewport()
 
@@ -2711,7 +2715,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// 助手正式回复开始,停止 spinner,把文本写进 chat
 		m.status = "streaming"
 		m.thinking = false
-		m.activeTool = ""
+		m.runningTools = nil
 		m.retryNotice = "" // 流式开始 = 重试成功,清掉提示
 		text := string(msg)
 		m.currentReply.WriteString(text)
@@ -2738,7 +2742,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// 也不计入"N 次工具调用"。其余工具照旧:紧凑单行 <icon> Name (主参数)。
 		if msg.Name != "Todo" && msg.Name != "AskUser" {
 			m.turnToolCalls++
-			m.activeTool = msg.Name
+			m.runningTools = append(m.runningTools, runningTool{ID: msg.ID, Name: msg.Name})
 			line := formatToolCallLine(msg.Name, msg.Args)
 			// 切到 tools 段。tools 段不走 markdown 渲染(refreshViewport 里特判),
 			// 所以单 \n 直接换行,无需 hard break trick。连续 tool_call 同段归并 → 一组色条。
@@ -2796,6 +2800,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.streamCh == nil {
 			return m, nil
 		}
+		m.dropRunningTool(msg.ID)
 		// 结果不再原样打印长输出。失败时短提示一行;成功默默吞掉(LLM 会用结果接着干)。
 		// 这样多轮工具调用看到的就是清爽的工具列表,不被几百行输出淹没。
 		if !msg.Success {
@@ -3096,7 +3101,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.streaming = false
 		m.thinking = false
 		m.compactingInTurn = false // 兜底:轮内压缩的复位消息可能没送到(中断/错误)
-		m.activeTool = ""
+		m.runningTools = nil
 		m.streamCh = nil
 		m.cancelAgent = nil
 		m.turnElapsed = time.Since(m.turnStartedAt)
@@ -3167,7 +3172,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.streaming = false
 		m.thinking = false
 		m.compactingInTurn = false // 兜底:轮内压缩的复位消息可能没送到(中断/错误)
-		m.activeTool = ""
+		m.runningTools = nil
 		m.retryNotice = "" // 重试耗尽/不可重试,落到这里报错,清掉重试提示
 		m.streamCh = nil
 		m.cancelAgent = nil
@@ -4379,7 +4384,7 @@ func (m *model) startWorkflowTurn(rawInput, name string, args any) tea.Cmd {
 	m.turnInputChars = sumHistoryChars(m.history)
 	m.turnOutputChars = 0
 	m.turnToolCalls = 0
-	m.activeTool = ""
+	m.runningTools = nil
 
 	workspace, _ := os.Getwd()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -4628,5 +4633,42 @@ func (m *model) navigateHistoryDown() {
 		m.input.CursorEnd()
 		m.inputHistoryIndex = -1
 		m.inputDraft = ""
+	}
+}
+
+// runningTool 是状态行用的"在跑的工具"条目。ID 即该调用的 tool_call id,
+// 并发执行下它是唯一能把 ToolCallResult 配回 ToolCallStart 的键(名字会重复)。
+type runningTool struct {
+	ID   string
+	Name string
+}
+
+// dropRunningTool 把一个已出结果的工具移出在跑列表。按 ID 配;配不到就不动
+// (Todo / AskUser 压根没入列,它们的结果走到这里是正常的 no-op)。
+func (m *model) dropRunningTool(id string) {
+	if id == "" {
+		return
+	}
+	for i := range m.runningTools {
+		if m.runningTools[i].ID == id {
+			m.runningTools = append(m.runningTools[:i], m.runningTools[i+1:]...)
+			return
+		}
+	}
+}
+
+// activeToolLabel 渲染状态行里的活动工具标签:
+//   - 0 个在跑 → 空串(状态行不显示这一节)
+//   - 1 个     → 工具名,与并行化之前完全一致
+//   - 多个     → "最先开始的那个 +N",如 "Read +2" —— 并发时让用户看到"这会儿在同时跑几个",
+//     而不是只看到一个名字。刻意不罗列全部名字:状态行是单行,列三四个工具名会把它撑爆。
+func (m *model) activeToolLabel() string {
+	switch n := len(m.runningTools); n {
+	case 0:
+		return ""
+	case 1:
+		return m.runningTools[0].Name
+	default:
+		return fmt.Sprintf("%s +%d", m.runningTools[0].Name, n-1)
 	}
 }
