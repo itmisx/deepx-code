@@ -20,6 +20,14 @@ type Tool struct {
 	Parameters  ToolParam                            `json:"parameters"`
 	Executor    func(args map[string]any) ToolResult `json:"-"`
 	ReadOnly    bool                                 `json:"-"`
+	// Available 非空时表示该工具按运行时条件暴露:返回 false 则它压根不出现在发给模型的
+	// 工具表里(见 VisibleTools)。只给**供应商私有能力**用 —— 目前唯一的使用者是 TTS,
+	// 它依赖 DeepSeek 的 /v1/tools/tts,换别家供应商时这个能力是真的不存在。
+	//
+	// 注意这**不是**权限开关:模式 / 角色的限制一律不走这里(见 allowedInMode 的注释),
+	// 那些靠 system prompt + executeTool 硬拦,为的是让工具表逐字节稳定、保前缀缓存。
+	// 能力的有无才配让工具表分叉 —— 而它只在换供应商时变,那本来就已经换掉整个缓存前缀了。
+	Available func() bool `json:"-"`
 }
 
 // ToolParam 工具参数 schema（OpenAI function calling 格式）
@@ -116,7 +124,25 @@ func (t Tool) ToOpenAISpec() OpenAIToolSpec {
 	}
 }
 
+// VisibleTools 返回当前运行时条件下对模型可见的内置工具(过滤掉 Available() 为 false 的)。
+//
+// 「发给模型的工具表」只有这一个来源:组装 tool specs(agent.buildToolSpecs)和算前缀签名
+// (tui.prefixSignature)都必须走它。两边各自遍历 Tools 的话,签名会和实际发送的工具表对不上,
+// 重启检测就漏判 —— 工具表变了却以为缓存还有效。
+func VisibleTools() []Tool {
+	out := make([]Tool, 0, len(Tools))
+	for _, t := range Tools {
+		if t.Available != nil && !t.Available() {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
 // Find 按名查找工具，找不到返回 nil。先查静态工具，再兜底查动态注入的 MCP 工具。
+// 刻意**不**过滤 Available —— 模型照着旧历史重发一个已下线的工具时,要能找到它的
+// Executor 去返回一条说明原因的失败(见 TextToSpeech),而不是"工具不存在"。
 func Find(name string) *Tool {
 	for i := range Tools {
 		if Tools[i].Name == name {
@@ -430,6 +456,28 @@ var Tools = []Tool{
 		},
 		Executor: ImgOCR,
 		ReadOnly: true, // 仅读取本地图片,不修改任何东西
+	},
+	{
+		Name: "TTS",
+		Description: "文字转语音:把一段文本合成为 wav 音频,默认立即播放给用户听。\n\n" +
+			"**仅当用户明确要求『读出来 / 念一遍 / 语音播报 / 生成配音』时才调用。** " +
+			"本工具按字符计费(约 ¥3/万字符),不要自作主张地把回答念出来 —— 用户要的是文字答案时,念一遍既花钱又帮倒忙。\n\n" +
+			"text 直接写要朗读的内容即可,Markdown 标记会被接口自动过滤。单次上限 10000 计费字符(中文每字算 2,ASCII 每字符算 1);" +
+			"长文本按自然段拆成多次调用 —— 每段都会在上一段播完前被打断,所以要朗读长文时请把 play 设为 false、只落盘。",
+		Parameters: ToolParam{
+			Type: "object",
+			Properties: map[string]PropDef{
+				"text":     {Type: "string", Description: "要朗读的文本"},
+				"voice_id": {Type: "string", Enum: ttsVoiceIDs, Description: "音色:stella=女声(默认),tide=男声"},
+				"path":     {Type: "string", Description: "可选,音频输出路径,必须以 .wav 结尾且不能是已存在的文件;省略则自动存到 ~/.deepx/tts/ 下按时间命名"},
+				"play":     {Type: "boolean", Description: "可选,是否合成后立即播放,默认 true;只要音频文件不要播放时传 false"},
+			},
+			Required: []string{"text"},
+		},
+		Executor: TextToSpeech,
+		// Available:语音合成是 DeepSeek 端点的私有接口,其它供应商没有 —— 没配 DeepSeek 时
+		// 这个工具不进工具表,省得模型看着一个用不了的能力反复试(见 tts.go 开头)。
+		Available: TTSAvailable,
 	},
 	{
 		Name: "SwitchModel",

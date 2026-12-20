@@ -300,8 +300,11 @@ func EstimateHistoryTokens(history []ChatMessage) int {
 func EstimatePromptTokens(workspace, skillCatalog, summary string, history []ChatMessage) int {
 	t := EstTokens(BuildSystemPrompt(workspace, skillCatalog, summary))
 
-	specs := make([]tools.OpenAIToolSpec, 0, len(tools.Tools))
-	for _, tl := range tools.Tools {
+	// 走 VisibleTools 而不是 Tools:估的是"实际发出去的 prompt 有多大",
+	// 而供应商私有工具(TTS)可能压根没发(见 buildToolSpecs)。
+	visible := tools.VisibleTools()
+	specs := make([]tools.OpenAIToolSpec, 0, len(visible))
+	for _, tl := range visible {
 		specs = append(specs, tl.ToOpenAISpec())
 	}
 	for _, tl := range tools.MCPTools() {

@@ -1744,9 +1744,12 @@ func ListenToStream(ch <-chan tea.Msg) tea.Cmd {
 
 // buildToolSpecs 组装本轮工具列表。当前所有模式 / 角色拿到的工具表一致(模式与角色限制都靠
 // system prompt + executeTool 兜底,不在这里裁剪),这样前缀缓存稳定。
+//
+// 唯一会让工具表分叉的是**供应商私有能力**(tools.VisibleTools 过滤的 Available):比如
+// TTS 只在 DeepSeek 端点下存在。那只在换供应商时变,而换供应商本来就换掉了整个缓存前缀。
 func buildToolSpecs(mode AgentMode) []tools.OpenAIToolSpec {
 	var out []tools.OpenAIToolSpec
-	for _, t := range tools.Tools {
+	for _, t := range tools.VisibleTools() {
 		if !allowedInMode(t, mode) {
 			continue
 		}

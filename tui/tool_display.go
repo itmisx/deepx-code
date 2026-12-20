@@ -279,6 +279,8 @@ func extractMainArg(name, argsJSON string) string {
 		return strVal(args["task"])
 	case "Fetch":
 		return strVal(args["url"])
+	case "TTS":
+		return strVal(args["text"])
 	case "LoadSkill":
 		return strVal(args["name"])
 	case "Memory":

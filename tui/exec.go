@@ -36,6 +36,8 @@ func RunExec(cfg agent.ModelConfig, prompt string) error {
 	// 单次 Write 的 content 上限同样按窗口注入(见 agent.WriteContentLimitFor),
 	// 否则 exec 下会一直吃 tools 的保守兜底值,与 TUI 行为不一致。
 	tools.SetWriteContentLimit(agent.WriteContentLimitFor(cfg))
+	// 语音合成只有 DeepSeek 端点有:配的是别家时 TTS 工具根本不进工具表(见 tools.SetTTS)。
+	tools.SetTTS(agent.TTSFor(cfg))
 	skillCatalog := buildSkillCatalog(loader)
 
 	// Ctrl+C → 取消 ctx;StartStream 在轮次间 / HTTP 层检测到取消会平滑收尾并 close channel。

@@ -257,10 +257,13 @@ CreatePlan
 | 记忆     | `Memory`                           |            ✓ |  ✓   |   ✓    |
 | 技能     | `LoadSkill`                        |            ✓ |  ✓   |   ✓    |
 | 图片     | `OCR`                              |            ✓ |  ✓   |   ✓    |
+| 语音     | `TTS`                              |            ✓ |  ✓   |   ✓    |
 | 规划     | `Todo` `CreatePlan`                | LLM 自主调用 |      |        |
 | 升级     | `SwitchModel`                      | LLM 自主调用 |      |        |
 
 > ⏳ = 自动执行，但需人工确认。
+>
+> `TTS` 仅在模型供应商为 DeepSeek 时才出现在工具表里（`/v1/tools/tts` 是 DeepSeek 私有接口，其它供应商没有）。
 
 ## ⌨️ Slash 命令
 

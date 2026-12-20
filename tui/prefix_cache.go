@@ -36,7 +36,9 @@ const restartCompactKeepFactor = 2
 //	  - 核心系统提示词 = BuildSystemPromptCore(workspace, skill) —— 含提示词正文 + workspace + skill 目录,
 //	    不含会话摘要、也不含 /goal 目标段(两者的变化都是会话的正常演进——压缩产生摘要、用户设定
 //	    目标——不该触发"重启压缩";两侧都不含,天然可比)。
-//	  - 内置工具 catalog:遍历 tools.Tools 取 ToOpenAISpec —— 工具增删/改 schema 都会变。
+//	  - 内置工具 catalog:遍历 tools.VisibleTools 取 ToOpenAISpec —— 工具增删/改 schema 都会变。
+//	    必须和 agent.buildToolSpecs 走同一个过滤(别直接遍历 tools.Tools),否则换供应商导致
+//	    TTS 这类私有能力上下线时,签名不动而实际工具表变了 → 漏判。
 //	  - mcp 配置:取自 mcp.json(server 身份),非实时连上的工具,避免异步上线/连接失败抖动。
 //
 // 这样 prompt 文本 / 工具 / skill / mcp 任一改动都能检测到,dev(go run)和发布版均生效,
@@ -44,8 +46,9 @@ const restartCompactKeepFactor = 2
 func (m *model) prefixSignature() string {
 	core := agent.BuildSystemPromptCore(m.workspace, m.skillCatalog)
 
-	specs := make([]tools.OpenAIToolSpec, 0, len(tools.Tools))
-	for _, t := range tools.Tools {
+	visible := tools.VisibleTools()
+	specs := make([]tools.OpenAIToolSpec, 0, len(visible))
+	for _, t := range visible {
 		specs = append(specs, t.ToOpenAISpec())
 	}
 	toolsJSON := agent.MarshalToolSpecs(specs)

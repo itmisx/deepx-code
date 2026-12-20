@@ -251,10 +251,13 @@ CreatePlan
 | メモリ      | `Memory`                           |          ✓ |  ✓   |   ✓    |
 | Skill       | `LoadSkill`                        |          ✓ |  ✓   |   ✓    |
 | 画像        | `OCR`                              |          ✓ |  ✓   |   ✓    |
+| 音声        | `TTS`                              |          ✓ |  ✓   |   ✓    |
 | 計画        | `Todo` `CreatePlan`                | LLM が呼び出し |   |        |
 | 昇格        | `SwitchModel`                      | LLM が呼び出し |   |        |
 
 > ⏳ = 自動実行されるが人間の確認が必要。
+>
+> `TTS` はプロバイダーが DeepSeek のときだけツール一覧に現れます（`/v1/tools/tts` は DeepSeek 固有のエンドポイントで、他社にはありません）。
 
 ## ⌨️ スラッシュコマンド
 

@@ -730,6 +730,11 @@ func initialModel(models agent.ModelConfig, needsSetup bool, version string, hub
 	// role=tool 的输出),小窗口模型单条就能顶爆,所以只能在源头挡。换模型(窗口变了)时要重设。
 	tools.SetWriteContentLimit(agent.WriteContentLimitFor(models))
 
+	// 语音合成(TTS)是 DeepSeek 端点的私有接口。配的是别家供应商时,这个工具压根不进
+	// 工具表 —— 所以换模型 / 换供应商的每条路径都得重设,否则工具表会停留在上一家的能力上。
+	// 必须在 detectRestartCompaction 之前:前缀签名要含当前工具表。
+	tools.SetTTS(agent.TTSFor(models))
+
 	// 沙箱:绑定 workspace(docker 挂载用)+ 恢复上次模式/镜像。docker 模式下首条命令惰性起容器;
 	// 若彼时 docker 不可用,EnsureDockerContainer 会给清晰错误,用户可 /sandbox native 切回。
 	tools.SetSandboxWorkspace(wd)

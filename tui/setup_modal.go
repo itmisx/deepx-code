@@ -508,6 +508,8 @@ func (m *model) submitSetup() tea.Cmd {
 	m.visionByModel = loadVisionCaps(m.models)
 	// 窗口也可能变了:单次 Write 上限随窗口自适应,重算注入(见 agent.WriteContentLimitFor)。
 	tools.SetWriteContentLimit(agent.WriteContentLimitFor(m.models))
+	// 换了端点 → TTS 可能上线/下线(只有 DeepSeek 有这个接口),重设凭据。
+	tools.SetTTS(agent.TTSFor(m.models))
 	// 重置 modal 状态
 	m.showSetup = false
 	m.setupRequired = false
@@ -618,6 +620,8 @@ func (m *model) applyProvider(name string) tea.Cmd {
 	m.visionByModel = loadVisionCaps(m.models)
 	// 窗口也可能变了:单次 Write 上限随窗口自适应,重算注入(见 agent.WriteContentLimitFor)。
 	tools.SetWriteContentLimit(agent.WriteContentLimitFor(m.models))
+	// 换了端点 → TTS 可能上线/下线(只有 DeepSeek 有这个接口),重设凭据。
+	tools.SetTTS(agent.TTSFor(m.models))
 	m.appendChat("System", fmt.Sprintf(T("provider.switched"), name, m.models.Flash.Model, m.models.Pro.Model))
 	m.refreshViewport()
 	// /provider 切供应商后同步 Web 面板模型名(Hub 快照的 Models 只在启动时设过一次,

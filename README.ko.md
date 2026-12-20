@@ -251,10 +251,13 @@ CreatePlan
 | 메모리      | `Memory`                           |          ✓ |  ✓   |   ✓    |
 | Skill       | `LoadSkill`                        |          ✓ |  ✓   |   ✓    |
 | 이미지      | `OCR`                              |          ✓ |  ✓   |   ✓    |
+| 음성        | `TTS`                              |          ✓ |  ✓   |   ✓    |
 | 계획        | `Todo` `CreatePlan`                | LLM이 호출 |     |        |
 | 승격        | `SwitchModel`                      | LLM이 호출 |     |        |
 
 > ⏳ = 자동 실행되지만 사람의 확인이 필요.
+>
+> `TTS`는 공급자가 DeepSeek일 때만 도구 목록에 나타납니다(`/v1/tools/tts`는 DeepSeek 전용 엔드포인트라 다른 공급자에는 없습니다).
 
 ## ⌨️ 슬래시 명령
 

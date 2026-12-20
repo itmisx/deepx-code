@@ -251,10 +251,13 @@ A built-in symbol-graph engine lets the model do symbol-level navigation + call-
 | Memory      | `Memory`                           |          ✓ |  ✓   |   ✓    |
 | Skill       | `LoadSkill`                        |          ✓ |  ✓   |   ✓    |
 | Image       | `OCR`                              |          ✓ |  ✓   |   ✓    |
+| Speech      | `TTS`                              |          ✓ |  ✓   |   ✓    |
 | Planning    | `Todo` `CreatePlan`                | LLM-invoked |     |        |
 | Upgrade     | `SwitchModel`                      | LLM-invoked |     |        |
 
 > ⏳ = runs automatically but needs human confirmation.
+>
+> `TTS` only appears in the tool table when the provider is DeepSeek (`/v1/tools/tts` is a DeepSeek-private endpoint; no other provider has it).
 
 ## ⌨️ Slash Commands
 

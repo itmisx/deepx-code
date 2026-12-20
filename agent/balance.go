@@ -31,7 +31,7 @@ func ProbeBalance(ctx context.Context, entry ModelEntry) (BalanceResult, error) 
 	if entry.BaseURL == "" || entry.APIKey == "" {
 		return BalanceResult{Supported: false}, nil
 	}
-	host := balanceHostOf(entry.BaseURL)
+	host := apiHostOf(entry.BaseURL)
 	switch {
 	case strings.Contains(host, "deepseek"):
 		return probeDeepSeekBalance(ctx, entry)
@@ -134,8 +134,9 @@ func currencySymbol(cur string) string {
 	}
 }
 
-// balanceHostOf 从 base_url 抽出 host(去 scheme / path),用于判定供应商。
-func balanceHostOf(rawURL string) string {
+// apiHostOf 从 base_url 抽出 host(去 scheme / path),用于判定供应商。
+// 余额查询(本文件)和 TTS 可用性(tts.go)都靠它 —— 两处判的都是"这是不是某家的端点"。
+func apiHostOf(rawURL string) string {
 	h := rawURL
 	if i := strings.Index(h, "://"); i >= 0 {
 		h = h[i+3:]
