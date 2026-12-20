@@ -33,15 +33,16 @@ const restartCompactKeepFactor = 2
 //
 //		hash(核心系统提示词文本 + 内置工具 catalog JSON + 排序后的 mcp.json 配置)
 //
-//	  - 核心系统提示词 = BuildSystemPrompt(workspace, skill, "") —— 含提示词正文 + workspace + skill 目录,
-//	    不含会话摘要(摘要变化是压缩的正常结果,不应触发"重启压缩";两侧都不含,天然可比)。
+//	  - 核心系统提示词 = BuildSystemPromptCore(workspace, skill) —— 含提示词正文 + workspace + skill 目录,
+//	    不含会话摘要、也不含 /goal 目标段(两者的变化都是会话的正常演进——压缩产生摘要、用户设定
+//	    目标——不该触发"重启压缩";两侧都不含,天然可比)。
 //	  - 内置工具 catalog:遍历 tools.Tools 取 ToOpenAISpec —— 工具增删/改 schema 都会变。
 //	  - mcp 配置:取自 mcp.json(server 身份),非实时连上的工具,避免异步上线/连接失败抖动。
 //
 // 这样 prompt 文本 / 工具 / skill / mcp 任一改动都能检测到,dev(go run)和发布版均生效,
 // 不再依赖 version 代理(之前手改提示词、go run 时 version 恒为 "dev",签名不变 → 漏检)。
 func (m *model) prefixSignature() string {
-	core := agent.BuildSystemPrompt(m.workspace, m.skillCatalog, "")
+	core := agent.BuildSystemPromptCore(m.workspace, m.skillCatalog)
 
 	specs := make([]tools.OpenAIToolSpec, 0, len(tools.Tools))
 	for _, t := range tools.Tools {

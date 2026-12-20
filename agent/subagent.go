@@ -11,6 +11,8 @@ import (
 )
 
 // streamOnceFn 是对 streamOnce 的可替换引用(seam),让测试能注入假模型响应,
+// 主 agent 循环(llm.go)与子 agent 循环共用它 —— 两边都走这个 seam,
+// 端到端模拟(goal_e2e_test.go)才能一次性驱动"主 agent + 裁判 + 起草"三方。
 // 确定性地验证「续写 / 退化重试」等子 agent 控制流,而不必真打网络。
 var streamOnceFn = streamOnce
 

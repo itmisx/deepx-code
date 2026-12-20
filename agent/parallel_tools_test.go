@@ -139,6 +139,7 @@ func TestRunToolsConcurrent_RespectsConcurrencyCap(t *testing.T) {
 	var cur, peak, total int
 	// 临时往工具表塞一个探针工具(tools.Tools 是包级 slice,测试内顺序执行,用完还原)。
 	gate := make(chan struct{})
+	var gateOnce sync.Once
 	orig := tools.Tools
 	tools.Tools = append(append([]tools.Tool(nil), orig...), tools.Tool{
 		Name:     "ParallelProbe",
@@ -154,8 +155,11 @@ func TestRunToolsConcurrent_RespectsConcurrencyCap(t *testing.T) {
 			mu.Unlock()
 			// 前 maxToolConcurrency 个到齐之前都卡住 —— 这样"峰值能打到上限"和
 			// "超出的确实在排队"两件事都被真正验证到,而不是碰运气。
+			//
+			// 必须用 Once:闸门放开后,后面几波同样会再次把 cur 顶到上限,
+			// 裸 close 第二次就是 "close of closed channel" panic(本测试最初就是这么挂的)。
 			if reached == maxToolConcurrency {
-				close(gate)
+				gateOnce.Do(func() { close(gate) })
 			}
 			<-gate
 			mu.Lock()

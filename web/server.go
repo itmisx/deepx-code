@@ -37,18 +37,22 @@ type Server struct {
 	OnListFiles func() []string
 
 	// 控制类回调:浏览器点按钮 → 注入回 TUI(同样经 program.Send,走相同 Update 逻辑)。
-	OnNewSession     func()             // 新建会话(/new)
-	OnSwitchSession  func(id string)    // 切换会话(/sessions 点击)
+	OnNewSession     func()                 // 新建会话(/new)
+	OnSwitchSession  func(id string)        // 切换会话(/sessions 点击)
 	OnRenameSession  func(id, title string) // 重命名会话
-	OnDeleteSession  func(id string)    // 删除会话
-	OnSetModel       func(role string) // 路由 auto/flash/pro
-	OnSetMode        func(mode string) // 权限模式 plan/auto/review
-	OnSetSandbox     func(mode string) // 沙箱 off/native/docker
-	OnSetWorkingMode func(mode string) // 工作模式 karpathy/openspec/superpowers
-	OnSetLang        func(lang string) // 界面语言 zh/en
+	OnDeleteSession  func(id string)        // 删除会话
+	OnSetModel       func(role string)      // 路由 auto/flash/pro
+	OnSetMode        func(mode string)      // 权限模式 plan/auto/review
+	OnSetSandbox     func(mode string)      // 沙箱 off/native/docker
+	OnSetWorkingMode func(mode string)      // 工作模式 karpathy/openspec/superpowers
+	// OnSetGoal 设定 / 清除 /goal 目标。text 为空 = 清除。
+	// 收**结构化**字段而非一行 `/goal a -- b; c` 文本:判据和约束里本来就可能含 " -- " 或 ";"
+	// (比如 `awk -F';'`),走文本再解析必然踩转义 —— 浏览器这边有现成的表单字段,没必要拼回去再拆。
+	OnSetGoal func(text string, criteria, constraints []string)
+	OnSetLang func(lang string) // 界面语言 zh/en
 
 	// 左栏操作:压缩会话 / MCP 增删(均需动 live agent 状态,经回调注入)。
-	OnCompact   func()                 // 手动压缩当前会话(等价 /compact)
+	OnCompact   func()                     // 手动压缩当前会话(等价 /compact)
 	OnMcpAdd    func(cfg mcp.ServerConfig) // 添加 MCP server 并连接
 	OnMcpDelete func(name string)          // 删除 MCP server 并断连
 }
@@ -192,6 +196,7 @@ func (s *Server) Serve() error {
 	mux.HandleFunc("/api/mode", s.handleMode)
 	mux.HandleFunc("/api/sandbox", s.handleSandbox)
 	mux.HandleFunc("/api/workingmode", s.handleWorkingMode)
+	mux.HandleFunc("/api/goal", s.handleGoal)
 	mux.HandleFunc("/api/lang", s.handleLang)
 	// 左栏操作:压缩会话 / MCP 管理 / Skill 管理
 	mux.HandleFunc("/api/compact", s.handleCompact)
@@ -706,6 +711,33 @@ func (s *Server) handleSandbox(w http.ResponseWriter, r *http.Request) {
 			s.OnSetSandbox(m)
 		}
 	})
+}
+
+// handleGoal 设定 / 清除 /goal 目标。
+//
+//	POST {"text":"...","criteria":["!go test ./...","三条路径都改了"],"constraints":["不许删测试"]}
+//	text 为空串 → 清除目标。
+//
+// 判据里的 "!" 前缀语义与 TUI 的 /goal 完全一致(由 agent.NewGoal 统一解释),
+// 这样两个入口不会对"什么算验证命令"产生分歧。
+func (s *Server) handleGoal(w http.ResponseWriter, r *http.Request) {
+	if !s.authed(r) || r.Method != http.MethodPost {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	var body struct {
+		Text        string   `json:"text"`
+		Criteria    []string `json:"criteria"`
+		Constraints []string `json:"constraints"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if s.OnSetGoal != nil {
+		s.OnSetGoal(strings.TrimSpace(body.Text), body.Criteria, body.Constraints)
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleWorkingMode(w http.ResponseWriter, r *http.Request) {

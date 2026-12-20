@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"deepx/agent"
 	"deepx/tools"
 
 	tea "charm.land/bubbletea/v2"
@@ -179,18 +180,31 @@ func (m model) View() tea.View {
 	if leftW < 1 {
 		leftW = 1
 	}
-	// 排队区(流式中暂存的待发送消息)挂在输入框上方,占 queuedH 行,从 body 高度里扣。
-	// 别让它把对话挤没:至少给 chat 留 1 行。它在左列,按 leftW 折行。
+	// 目标行(/goal 设定后常驻)+ 排队区(流式中暂存的待发送消息)都挂在输入框上方,
+	// 各占若干行、一起从 body 高度里扣。别让它们把对话挤没:至少给 chat 留 1 行。
+	//
+	// 目标行排在排队区上方 —— 排队区是"马上要发出去的东西",该紧贴输入框;
+	// 目标是整轮会话的背景,离输入框远一格更合适。
+	goalLines := m.goalDisplayLines(leftW)
 	queuedLines := m.queuedDisplayLines(leftW)
-	if maxQ := m.height - inputAreaHeight - 1; len(queuedLines) > maxQ {
+	if maxQ := m.height - inputAreaHeight - 1 - len(goalLines); len(queuedLines) > maxQ {
 		if maxQ < 0 {
 			maxQ = 0
 		}
 		queuedLines = queuedLines[:maxQ]
 	}
-	queuedH := len(queuedLines)
+	// 极端矮窗口:目标行自己也可能放不下,同样截掉(优先保住 chat 的那 1 行)。
+	if maxG := m.height - inputAreaHeight - 1 - len(queuedLines); len(goalLines) > maxG {
+		if maxG < 0 {
+			maxG = 0
+		}
+		goalLines = goalLines[:maxG]
+	}
+	// aboveInputH = 输入框上方被目标行 + 排队区占掉的总行数。光标 Y 也按它算
+	// (见下方 inputY),所以这两块增减行数不会让光标错位。
+	aboveInputH := len(goalLines) + len(queuedLines)
 
-	bodyH := m.height - inputAreaHeight - queuedH
+	bodyH := m.height - inputAreaHeight - aboveInputH
 	if bodyH < 1 {
 		bodyH = 1
 	}
@@ -229,16 +243,17 @@ func (m model) View() tea.View {
 		}
 		inputRows[i] = gutter + tl
 	}
-	inputLines := make([]string, 0, queuedH+len(inputRows)+inputTopPad+inputBotPad)
+	inputLines := make([]string, 0, aboveInputH+len(inputRows)+inputTopPad+inputBotPad)
 	for i := 0; i < inputTopPad; i++ {
 		// 顶部留白第一行挂活动状态行(运行中 spinner+耗时 / 空闲"就绪"),其余空行。
-		// inputTopPad 不变 → 光标 Y(bodyH+queuedH+inputTopPad)也不变。
+		// inputTopPad 不变 → 光标 Y(bodyH+aboveInputH+inputTopPad)也不变。
 		if i == 0 && inputTopPad > 0 {
 			inputLines = append(inputLines, m.statusFooterLine(leftW))
 			continue
 		}
 		inputLines = append(inputLines, "")
 	}
+	inputLines = append(inputLines, goalLines...)   // 目标行在上
 	inputLines = append(inputLines, queuedLines...) // 排队区紧贴输入框上方
 	inputLines = append(inputLines, inputRows...)
 	for i := 0; i < inputBotPad; i++ {
@@ -325,7 +340,7 @@ func (m model) View() tea.View {
 		}
 		palette := renderCommandPalette(matches, idx, leftW)
 		// 输入框首行 Y = body(bodyH) + 排队区行数 + 顶部留白行数
-		inputY := bodyH + queuedH + inputTopPad
+		inputY := bodyH + aboveInputH + inputTopPad
 		startY := inputY - len(matches)
 		if startY < 0 {
 			startY = 0
@@ -342,7 +357,7 @@ func (m model) View() tea.View {
 				idx = 0
 			}
 			palette := renderFileMentionPalette(matches, idx, leftW)
-			inputY := bodyH + queuedH + inputTopPad
+			inputY := bodyH + aboveInputH + inputTopPad
 			startY := inputY - len(matches)
 			if startY < 0 {
 				startY = 0
@@ -408,7 +423,7 @@ func (m model) View() tea.View {
 	if !m.showSetup && !m.showLangModal && !m.showWorkingModeModal && !m.showSandboxModal && !m.showProviderModal && !m.showMcpAdd && !m.showWebConfig && !m.showMcpDelete && !m.showSkillAdd && !m.showSkillDelete && !m.showSessionList && !m.reviewPending && !m.askPending && !m.cursorBlinkOff {
 		if c := m.input.Cursor(); c != nil {
 			c.Position.X += inputGutterWidth
-			c.Position.Y += bodyH + queuedH + inputTopPad
+			c.Position.Y += bodyH + aboveInputH + inputTopPad
 			v.Cursor = c
 		}
 	}
@@ -495,8 +510,12 @@ func (m model) queuedDisplayLines(width int) []string {
 	dim := lipgloss.NewStyle().Foreground(subtleColor).Render
 	gutter := strings.Repeat(" ", inputGutterWidth)
 	avail := width - inputGutterWidth - 2 // 2 = "↳ " 标记宽
-	if avail < 8 {
-		avail = 8
+	// 放不下就整块不显示,**不要**往上兜到 8 ——  兜底会让这行真的宽出 width,
+	// 而左列是逐行锁宽拼接的,多出来的列会把右边那条分隔线顶歪
+	// (同 goalDisplayLines 的 minTextCols;对照「控制字符顶歪分割线」那次修复)。
+	const minTextCols = 6
+	if avail < minTextCols {
+		return nil
 	}
 	shown := m.queuedInput
 	overflow := 0
@@ -511,7 +530,8 @@ func (m model) queuedDisplayLines(width int) []string {
 		lines = append(lines, gutter+dim("↳ "+oneLine))
 	}
 	if overflow > 0 {
-		lines = append(lines, gutter+dim("… +"+strconv.Itoa(overflow)))
+		// "… +N" 这行不吃 "↳ " 的 2 列,但同样不能超宽:条数极多时数字也会变长。
+		lines = append(lines, gutter+dim(ansi.Truncate("… +"+strconv.Itoa(overflow), avail+2, "")))
 	}
 	return lines
 }
@@ -566,6 +586,8 @@ func (m model) statusFooterLine(_ int) string {
 	if label := m.activeToolLabel(); label != "" {
 		left += dim(" · " + label)
 	}
+	// /goal 的状态不在这里显示 —— 它有输入框上方那条常驻目标行(goalDisplayLines),
+	// 而那行就紧挨在本行下面。两处都显示等于同一件事连写两遍。
 	// API 退避重试中:状态行实时显示「重试 N/10」,醒目色(对标 Claude Code 的 attempt 计数)。
 	if m.retryNotice != "" {
 		left += dim(" · ") + lipgloss.NewStyle().Foreground(lipgloss.Color("11")).Bold(true).Render("⟳ "+m.retryNotice)
@@ -1000,4 +1022,75 @@ func (m model) rightPanelView() string {
 	}
 
 	return strings.Join(rows, "\n")
+}
+
+// goalGutterIcon 是目标行的前缀标记,与状态行的 ◆ 一致。
+const goalGutterIcon = "◆ "
+
+// goalDisplayLines 渲染输入框上方那行目标指示:`◆ /goal <目标> (2/3)`。
+//
+// 为什么要常驻一行而不是只放状态行:目标模式会**改变 deepx 的行为**(它不再听你说"好了就停",
+// 而是核对判据、没达成就自己接着干)。这种模式必须在输入框边上一直可见,否则用户发一条
+// "算了先这样" 却被系统顶回去继续干,会完全不明白发生了什么。状态行那个 ◆ goal 2/3 太小、
+// 而且和一堆别的指示挤在一起。
+//
+// 起草期间(goalDrafting)目标还没落地,agent.CurrentGoal() 仍是 nil —— 但这行必须**立刻**
+// 出现。起草要翻仓库找验证命令,几秒到几十秒,期间只有状态行一个小 spinner 的话,
+// 用户的体感是"回车后什么都没发生"。所以这里优先取 goalDraftText。
+//
+// 无目标且没在起草时返回 nil(不占行)。
+func (m model) goalDisplayLines(width int) []string {
+	g := agent.CurrentGoal()
+	goalText := ""
+	if g != nil {
+		goalText = g.Text
+	}
+	if m.goalDrafting && m.goalDraftText != "" {
+		goalText = m.goalDraftText // 起草中的目标压过旧目标:用户看的是刚敲进去的那条
+	}
+	if goalText == "" {
+		return nil
+	}
+	dim := lipgloss.NewStyle().Foreground(subtleColor).Render
+	mark := lipgloss.NewStyle().Foreground(userBarColor).Bold(true).Render(goalGutterIcon)
+
+	// 进度后缀:起草/核对中给文字,核对过给 达成/总数,没核对过只给判据条数。
+	suffix := ""
+	switch {
+	case m.goalDrafting:
+		suffix = " (" + T("goal.drafting_short") + ")"
+	case m.goalChecking:
+		// 跑命令的核对可能几分钟,且 Esc 要等当前命令结束 —— 说清在跑命令,别笼统说"核对中"。
+		if g.HasVerifyCommands() {
+			suffix = " (" + T("goal.checking_cmd") + ")"
+		} else {
+			suffix = " (" + T("goal.checking") + ")"
+		}
+	case m.goalTotal > 0:
+		suffix = " (" + strconv.Itoa(m.goalMet) + "/" + strconv.Itoa(m.goalTotal) + ")"
+	case g != nil:
+		// 统一成分数,不要在同一个括号位置交替出现 "(4)" 和 "(1/4)" —— 形状一样、含义不同,
+		// "(4)" 会被读成"第 4 条"。还没核对过就是 0/N。
+		suffix = " (0/" + strconv.Itoa(len(g.Criteria)) + ")"
+	}
+
+	gutter := strings.Repeat(" ", inputGutterWidth)
+	const prefix = "/goal "
+	// 固定开销 = gutter + ◆ 标记 + "/goal "。余下的分给目标文本和进度后缀。
+	budget := width - inputGutterWidth - ansi.StringWidth(goalGutterIcon) - ansi.StringWidth(prefix)
+
+	// 绝不能让这行溢出 leftW:左列是逐行锁宽拼接的,多出来的列会把右边的分隔线顶歪
+	// (对照「控制字符顶歪分割线」那次修复)。窄到放不下时按"后缀 → 整行"的顺序放弃,
+	// 而不是硬塞一个超宽的行 —— 下游 padLinesToWidth 虽然也会截,但那是兜底,不是契约。
+	const minTextCols = 6
+	if budget-ansi.StringWidth(suffix) < minTextCols {
+		suffix = "" // 先砍进度后缀,保住目标文本
+	}
+	if budget-ansi.StringWidth(suffix) < minTextCols {
+		return nil // 还是放不下 → 这行干脆不显示(极窄窗口,显示半个字没意义)
+	}
+
+	text := strings.NewReplacer("\n", " ", "\r", " ", "\t", " ").Replace(goalText)
+	text = ansi.Truncate(text, budget-ansi.StringWidth(suffix), "…")
+	return []string{gutter + mark + dim(prefix+text+suffix)}
 }

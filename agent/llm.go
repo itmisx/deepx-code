@@ -44,7 +44,6 @@ const (
 	compactHeadroomFloor = 30_000  // headroom 绝对下限:极小窗口也留够单轮暴涨缓冲
 	compactHeadroomCap   = 180_000 // headroom 绝对上限:大窗口不必按比例留那么多,省得过早压
 
-
 	// compactRetryCooldown:轮内压缩**瞬时失败**(超时/网络)后,隔这么多圈工具往返再重试。
 	// 只作用于瞬时失败(轮数不足走永久关,不冷却),故取 4 即可:够稀释反复发压缩请求 / 反复等
 	// 10 分钟超时,又能在长任务里较快恢复压缩。冷却期间 reclaim 不受影响、每圈照常兜底。
@@ -94,6 +93,7 @@ type RetryNoticeMsg struct {
 	Delay   time.Duration // 本次退避等待时长
 	Reason  string        // 触发原因,如 "HTTP 429" / 网络错误
 }
+
 // ToolCallStartMsg / ToolCallResultMsg 必须带 ID(= 该调用的 ToolCallID):一轮里的
 // 只读调用会并发执行(见 parallel_tools.go),N 条 start 会在任何 result 之前先发完,
 // UI 侧再靠"最近一个同名 running"去配对结果就会串位置(两个并发 Read 尤其典型)。
@@ -611,6 +611,12 @@ func coreSystemPrompt(workspace, skillCatalog string) string {
 // 摘要垫在最后:核心 + skill 那段会话内字节不变,即使摘要每次压缩都变,前缀仍命中,
 // 失效点只从摘要开始(详见前缀缓存优化设计)。
 func BuildSystemPrompt(workspace, skillCatalog, summary string) string {
+	return buildSystemPrompt(workspace, skillCatalog, summary, goalSystemPrompt())
+}
+
+// buildSystemPrompt 是纯函数版本:摘要和目标段都由调用方显式给出,不读任何全局状态。
+// BuildSystemPrompt 传 goalSystemPrompt();BuildSystemPromptCore 两个都传空。
+func buildSystemPrompt(workspace, skillCatalog, summary, goalSection string) string {
 	base := coreSystemPrompt(workspace, skillCatalog)
 	// 持久偏好/项目约定:读会话内冻结的快照(currentPrefs),只在启动 / 压缩时由 RefreshPreferences 刷新,
 	// 中途每轮复用同一份 → 前缀稳定、缓存命中。会话中途写入的 AGENTS.md 下次压缩/重启才生效。
@@ -620,7 +626,23 @@ func BuildSystemPrompt(workspace, skillCatalog, summary string) string {
 	if summary != "" {
 		base += "\n\n# 当前工作状态(checkpoint,此前对话的压缩,延续上下文)\n" + summary
 	}
+	// /goal 的**静态**目标段(目标 / 判据原文 / 约束)。放这儿是因为 compact.go 已写明
+	// 「history 仅含会话消息(不含 system)」—— 压缩后 system prompt 由本函数重建,
+	// 所以目标扛过压缩不需要任何额外代码。达成状态是动态的,绝不在这里(会每轮改前缀、
+	// 把缓存打穿),它走临时注入的 user 消息,见 goalLoop.advance。
+	if goalSection != "" {
+		base += "\n\n" + goalSection
+	}
 	return base
+}
+
+// BuildSystemPromptCore 是 system prompt 里「长期不变」的那部分,专供前缀签名使用:
+// 不含会话摘要,也不含 /goal 目标段。
+//
+// 两者都排除的理由相同(见 tui.prefixSignature 的注释):它们的变化是会话的正常演进
+// (压缩产生摘要、用户设定目标),不该被当成"提示词版本变了"去触发重启压缩。
+func BuildSystemPromptCore(workspace, skillCatalog string) string {
+	return buildSystemPrompt(workspace, skillCatalog, "", "")
 }
 
 func StartStream(
@@ -712,6 +734,9 @@ func StartStream(
 		// lastFile = 本轮最近操作的文件路径,给 Update 漏 path 时兜底回填(issue #81)。
 		var lastFile string
 
+		// gl 跟踪 /goal 的推进状态(已挡回次数 / 原地打转检测)。作用域是本次 StartStream
+		// = 本轮用户消息:用户中途插话说明他要介入,计数归零是对的。
+		var gl goalLoop
 		// noProgressRounds = 连续「全部工具调用失败」的轮数;到 maxNoProgressRounds 判定卡死中止。
 		// 任一轮有工具成功就归零。无绝对轮数上限(见 maxNoProgressRounds 注释),跑到模型自己停为止。
 		noProgressRounds := 0
@@ -806,7 +831,7 @@ func StartStream(
 				budgetWarned = true
 				ch <- OutputBudgetLowMsg{Available: avail}
 			}
-			assistantContent, reasoning, toolCalls, finishReason, usage, err := streamOnce(
+			assistantContent, reasoning, toolCalls, finishReason, usage, err := streamOnceFn(
 				ctx,
 				currentEntry.APIKey, currentEntry.BaseURL, currentEntry.Model,
 				rendered, clampMaxTokens(currentEntry.MaxTokens, currentEntry.ContextWindow, rendered), toolSpecs,
@@ -820,7 +845,7 @@ func StartStream(
 				currentEntry.Vision = false
 				ch <- VisionUnsupportedMsg{Model: currentEntry.Model, BaseURL: currentEntry.BaseURL}
 				rendered := renderConvoImages(renderWorkingMode(convo, workingMode), false)
-				assistantContent, reasoning, toolCalls, finishReason, usage, err = streamOnce(
+				assistantContent, reasoning, toolCalls, finishReason, usage, err = streamOnceFn(
 					ctx,
 					currentEntry.APIKey, currentEntry.BaseURL, currentEntry.Model,
 					rendered, clampMaxTokens(currentEntry.MaxTokens, currentEntry.ContextWindow, rendered), toolSpecs,
@@ -885,11 +910,44 @@ func StartStream(
 			})
 
 			if len(toolCalls) == 0 {
+				// === 一轮对话到此结束 ===
 				// 完成度门禁:别把"这轮没工具调用"直接当成"任务完成"。
 				// 纯文本被长度截断、或还有未完成 todo 时,注入一条提示再跑一轮,催它继续。
 				if nudge := completionGate(truncated, lastTodo, &gateNudges); nudge != "" {
 					convo = append(convo, ChatMessage{Role: "user", Content: nudge})
 					continue
+				}
+				// /goal 门禁:有目标时派独立子 agent 逐条核对判据,没达成就打回继续。
+				// **只在这里判**(不是每个工具轮都判):裁判是个完整的子 agent 循环,会读文件、
+				// 跑验证命令;按工具轮判的话几十轮 × 一次全量测试能把任务拖垮。按对话轮判,
+				// 一个任务通常只判 1~3 次。
+				if goal := CurrentGoal(); goal != nil {
+					ch <- GoalCheckMsg{Checking: true}
+					verdict, jerr := judgeGoal(ctx, models, goal, workspace, skillCatalog, assistantContent, ch)
+					if jerr != nil {
+						// 裁判自己挂了(网络 / 模型故障)→ **放行**,不要把用户卡在这里。
+						// 门禁的价值是拦"模型自称做完了",不是在基础设施抖动时锁死会话。
+						ch <- GoalCheckMsg{Err: jerr}
+					} else {
+						decision, text := gl.advance(goal, verdict)
+						ch <- GoalCheckMsg{Verdict: &verdict, Total: len(goal.Criteria), Continued: decision == goalContinue}
+						switch decision {
+						case goalPass:
+							// 达成即自动清除目标(对齐 Claude Code),免得下一条消息还被它卡着。
+							ClearGoal()
+							ch <- GoalDoneMsg{Goal: goal}
+						case goalContinue:
+							convo = append(convo, ChatMessage{Role: "user", Content: text})
+							continue
+						case goalAbort:
+							ClearGoal()
+							convo = append(convo, ChatMessage{Role: "assistant", Content: text})
+							ch <- HistoryUpdateMsg{History: convo}
+							ch <- GoalAbortMsg{Reason: text}
+							ch <- StreamDoneMsg{}
+							return
+						}
+					}
 				}
 				ch <- HistoryUpdateMsg{History: convo}
 				ch <- StreamDoneMsg{}

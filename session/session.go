@@ -71,6 +71,10 @@ type stateFile struct {
 	PrefixModel string         `json:"prefix_model,omitempty"` // 上次实际发送用的 model ID(缓存按模型分,压缩需同模型才命中)
 	WorkingMode string         `json:"working_mode,omitempty"` // 工作模式 kp/openspec/sp(按会话保存,切会话时同步)。空 = 默认 kp
 	ModelPin    string         `json:"model_pin,omitempty"`    // /model 锁定 auto/flash/pro(按子会话保存,切会话时同步)。空 = auto
+	// Goal 是 /goal 目标的 JSON(目标 / 判据 / 约束 / 轮数上限),按会话保存。空 = 无目标。
+	// 存 JSON 字符串而非结构体:session 包刻意不依赖 agent 包,由调用方自己 marshal
+	// (同 WorkingMode / ModelPin 都只存原始串,语义归调用方)。
+	Goal string `json:"goal,omitempty"`
 
 	// ShadowCut 影子热压(shadow checkpoint)的切点 —— history[:ShadowCut] 已被压进 shadow 文件,
 	// history[ShadowCut:] 是保留尾部。仅 >1h 冷重启时应用(见 tui 重启加载),0 = 无影子。
@@ -354,6 +358,25 @@ func (m *Manager) LoadWorkingMode() string {
 		return ""
 	}
 	return s.WorkingMode
+}
+
+// SaveGoal 写入 /goal 目标(JSON 串)到当前子会话的 state.json。空串 = 清除。失败静默。
+func (m *Manager) SaveGoal(goalJSON string) {
+	m.updateState(func(s *stateFile) { s.Goal = goalJSON })
+}
+
+// LoadGoal 读 /goal 目标的 JSON 串;缺失返回空串。
+func (m *Manager) LoadGoal() string {
+	path := filepath.Join(m.convDir, "state.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var s stateFile
+	if err := json.Unmarshal(data, &s); err != nil {
+		return ""
+	}
+	return s.Goal
 }
 
 // SaveModelPin 写入 /model 锁定到当前子会话的 state.json。失败静默。

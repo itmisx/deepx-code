@@ -66,6 +66,13 @@ type Event struct {
 
 	// queued(流式/压缩中排队待发送的消息原文,FIFO);空 = 队列已清空
 	Queued []string `json:"queued,omitempty"`
+
+	// goal(目标本体;nil = 清除)/ goal_check(核对进度)
+	Goal         *GoalView `json:"goalView,omitempty"`
+	GoalChecking bool      `json:"goalChecking,omitempty"`
+	GoalMet      int       `json:"goalMet,omitempty"`
+	GoalTotal    int       `json:"goalTotal,omitempty"`
+	GoalUnmet    []int     `json:"goalUnmet,omitempty"`
 }
 
 // PlanNode 是发往前端的 plan DAG 节点。
@@ -99,6 +106,25 @@ func ToWebEvent(msg tea.Msg) (Event, bool) {
 	case agent.ToolCallResultMsg:
 		ok := m.Success
 		return Event{Kind: "tool_result", CallID: m.ID, Name: m.Name, Output: m.Output, Success: &ok}, true
+	case agent.GoalCheckMsg:
+		// 裁判失败时不推进度(门禁已放行),推一条"核对结束"把 checking 关掉即可。
+		if m.Checking {
+			return Event{Kind: "goal_check", GoalChecking: true}, true
+		}
+		if m.Err != nil {
+			return Event{Kind: "goal_check"}, true
+		}
+		return Event{
+			Kind:      "goal_check",
+			GoalMet:   m.MetCount(),
+			GoalTotal: m.Total,
+			GoalUnmet: m.UnmetIndexes(),
+		}, true
+	case agent.GoalDoneMsg:
+		// 达成 → 目标已自动清除,推一条空目标让前端收起看板。
+		return Event{Kind: "goal"}, true
+	case agent.GoalAbortMsg:
+		return Event{Kind: "goal"}, true
 	case agent.ModelSwitchMsg:
 		return Event{Kind: "model_switch", Role: m.Role, ModelID: m.ModelID, Reason: m.Reason}, true
 	case agent.PlanCreatedMsg:

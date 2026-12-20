@@ -10,6 +10,8 @@ import (
 	"deepx/tools"
 	"deepx/web"
 	"deepx/workflow"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -278,6 +280,19 @@ type model struct {
 	spinner  spinner.Model
 	thinking bool
 
+	// goalDrafting=true 期间"按目标起草判据"的子 agent 在跑(它要翻仓库找测试命令,几秒到几十秒)。
+	goalDrafting bool
+	// goalDraftText 是正在起草的那个目标的正文。单独存一份,是为了让输入框上方的目标行
+	// **立刻**出现 —— 起草期间 agent.CurrentGoal() 还是 nil,只认它的话用户要干等几十秒
+	// 才看到任何反馈,体感就是"回车后没反应"。
+	goalDraftText string
+
+	// goalChecking / goalMet / goalTotal 是 /goal 判据核对的实时状态,只用于状态行指示。
+	// goalChecking=true 期间裁判子 agent 在跑(可能几十秒,因为它要执行验证命令)。
+	goalChecking bool
+	goalMet      int
+	goalTotal    int
+
 	// runningTools 是此刻正在执行的工具(ToolCallStart 入列,对应 ToolCallResult 出列;
 	// TokenMsg / 流结束时整体清空)。仅用于输入框上方的活动状态行。
 	//
@@ -504,6 +519,22 @@ type webAskAnswerMsg struct{ answer string }
 
 // webInterruptMsg 是浏览器点"停止":中断当前执行,等价于终端按 Esc。
 type webInterruptMsg struct{}
+
+// goalDraftMsg 是"按目标起草判据"的后台结果(见 startGoalDraft)。
+type goalDraftMsg struct {
+	goalText string
+	criteria []string
+	err      error
+	parseErr error // 原始的"缺判据"错误,起草失败时展示它(含用法说明)
+}
+
+// webSetGoalMsg 是浏览器设定 / 清除 /goal 目标(text 为空 = 清除)。
+// 带的是结构化字段而非一行命令文本:判据里可能含 " -- " 或 ";",拼成文本再解析必踩转义。
+type webSetGoalMsg struct {
+	text        string
+	criteria    []string
+	constraints []string
+}
 
 // 左栏操作:压缩会话 / MCP 增删(经 program.Send 注入,走相同 Update)。
 type webCompactMsg struct{}
@@ -785,6 +816,8 @@ func initialModel(models agent.ModelConfig, needsSetup bool, version string, hub
 		// 摘要是内存态,每轮注入 system prompt 尾部;不再作为 history 消息。
 		m.summary = sess.LoadSummary()
 
+		restoreGoalFrom(sess)
+
 		var gobOK bool
 		var gobHistory []agent.ChatMessage
 		if err := sess.LoadGob("history.gob", &gobHistory); err == nil && len(gobHistory) > 0 {
@@ -1049,7 +1082,7 @@ func onOff(b bool) string {
 	return "off"
 }
 
-// broadcastControlState 把全部控制态(权限模式 / 沙箱 / 工作模式 / 代码图谱 + 会话列表)
+// broadcastControlState 把全部控制态(权限模式 / 沙箱 / 工作模式 / 代码图谱 / 目标 + 会话列表)
 // 推给 web,使浏览器状态栏与 TUI 对齐。启动时与每次切会话后调用。
 func (m model) broadcastControlState() {
 	if m.hub == nil {
@@ -1062,6 +1095,7 @@ func (m model) broadcastControlState() {
 	m.broadcast(web.Event{Kind: "working_mode", Text: string(m.workingMode)})
 	m.broadcast(web.Event{Kind: "codegraph", Text: tools.CodeGraphStatus()})
 	m.broadcast(web.Event{Kind: "show_thinking", Text: onOff(m.showThinking)})
+	m.broadcastGoal() // /goal 是按会话的,切过去要跟着换(含"切到没目标的会话"要清掉)
 	m.broadcastSessions()
 }
 
@@ -1245,6 +1279,7 @@ func (m model) submitUserInput(input string) (model, tea.Cmd) {
 	m.turnOutputChars = 0
 	m.turnToolCalls = 0
 	m.runningTools = nil
+	m.goalChecking = false
 
 	m.refreshViewport()
 
@@ -1362,6 +1397,54 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, func() tea.Msg { return reviewResultMsg{} }
 		}
 		return m, nil
+
+	case goalDraftMsg:
+		m.goalDrafting = false
+		m.goalDraftText = ""
+		if msg.err != nil {
+			// 起草失败 → 回到"自己写"那条路,原样给出用法说明。
+			m.broadcastGoal() // 把 web 端的 drafting 态收回去(否则它会一直转)
+			m.noticeChat("⚠ " + T("goal.draft_failed") + ":" + msg.err.Error() + "\n\n" + msg.parseErr.Error())
+			m.refreshViewport()
+			return m, nil
+		}
+		// 起草完直接生效。判据在 applyGoal 的回显里会完整列出,要改就再发一条 /goal。
+		g, err := agent.NewGoal(msg.goalText, msg.criteria, nil)
+		if err == nil {
+			// 起草出来的验证命令没有任何人读过 → 首次执行前要人工确认(见 agent.approveVerify)。
+			g.MarkUnvetted()
+		}
+		if err != nil {
+			m.broadcastGoal()
+			m.noticeChat("⚠ " + T("goal.draft_failed") + ":" + err.Error())
+			m.refreshViewport()
+			return m, nil
+		}
+		cmd := m.applyGoal(g)
+		m.refreshViewport()
+		return m, cmd
+
+	case webSetGoalMsg:
+		if strings.TrimSpace(msg.text) == "" {
+			return m, m.applyGoal(nil)
+		}
+		// 与 TUI 的 /goal 共用 agent.NewGoal,"!" 语义和校验规则只有一份。
+		g, err := agent.NewGoal(msg.text, msg.criteria, msg.constraints)
+		if err == nil {
+			// 经 /api/goal 送进来的命令同样要确认:验证命令由 deepx 直接执行、不经模型,
+			// token 泄露时这里就是一条直通的远程执行通道。
+			g.MarkUnvetted()
+		}
+		if err != nil {
+			// 没给判据 → 同 TUI:起草一版推回表单让用户过目,而不是直接报错。
+			// 两个入口在这件事上必须一致,否则"终端能自动起草、浏览器只报错"没法向用户解释。
+			if errors.Is(err, agent.ErrGoalNeedsCriteria) {
+				return m, m.startGoalDraft(msg.text, err)
+			}
+			m.noticeChat("⚠ " + err.Error())
+			return m, nil
+		}
+		return m, m.applyGoal(g)
 
 	case webInterruptMsg:
 		// 浏览器点"停止":等价于终端按 Esc,中断当前执行。
@@ -2716,6 +2799,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.status = "streaming"
 		m.thinking = false
 		m.runningTools = nil
+		m.goalChecking = false
 		m.retryNotice = "" // 流式开始 = 重试成功,清掉提示
 		text := string(msg)
 		m.currentReply.WriteString(text)
@@ -2796,6 +2880,63 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.refreshViewport()
 		return m, nil
 
+	case agent.GoalCheckMsg:
+		if m.streamCh == nil {
+			return m, nil
+		}
+		switch {
+		case msg.Checking:
+			// 裁判要跑验证命令(本仓库 `go test -race` 就要 170 秒),没有这条提示
+			// 用户会以为卡死了。状态行同时显示(见 activeToolLabel 旁的 goalChecking)。
+			m.goalChecking = true
+			m.status = "tool"
+			if !m.thinking {
+				m.thinking = true
+				cmds = append(cmds, m.spinner.Tick)
+			}
+		case msg.Err != nil:
+			m.goalChecking = false
+			m.noticeChat(fmt.Sprintf(T("goal.judge_failed"), msg.Err.Error()))
+		default:
+			m.goalChecking = false
+			m.goalMet, m.goalTotal = msg.MetCount(), msg.Total
+			if msg.Continued {
+				// 没有这行,用户看到的是"模型写完总结了,然后毫无征兆地又开始调工具"。
+				// 只给一行:判据全文不展开(目标行 + `/goal` 已经能看),但"为什么没停"必须说。
+				m.noticeChat(fmt.Sprintf(T("goal.continued"), msg.MetCount(), msg.Total))
+			}
+		}
+		m.refreshViewport()
+		return m, tea.Batch(append(cmds, agent.ListenToStream(m.streamCh))...)
+
+	case agent.GoalDoneMsg:
+		if m.streamCh == nil {
+			return m, nil
+		}
+		m.goalChecking = false
+		m.goalMet, m.goalTotal = 0, 0
+		m.persistGoal() // agent 侧已自动清除目标,这里同步删盘上的副本
+		// 走 noticeChat 而不是只写本地 chatContent:ToWebEvent 把 GoalDoneMsg 降成了
+		// 一条空 goal 事件(只收起看板),文字整段丢了 —— 浏览器端会看到任务停了、
+		// 面板消失,却没有任何解释。
+		m.noticeChat(T("goal.achieved"))
+		m.refreshViewport()
+		return m, tea.Batch(append(cmds, agent.ListenToStream(m.streamCh))...)
+
+	case agent.GoalAbortMsg:
+		if m.streamCh == nil {
+			return m, nil
+		}
+		m.goalChecking = false
+		m.goalMet, m.goalTotal = 0, 0
+		m.persistGoal() // 同上:熔断时 agent 侧也清了目标
+		// 熔断原因已由 agent 侧写进 convo(assistant 消息),这里负责显示 + 推给浏览器。
+		// 同上:HistoryUpdateMsg 不在 ToWebEvent 的 switch 里,不走 noticeChat 的话
+		// web 端拿不到中止原因 —— 而"为什么停了"正是这一刻最该说清的事。
+		m.noticeChat(msg.Reason)
+		m.refreshViewport()
+		return m, tea.Batch(append(cmds, agent.ListenToStream(m.streamCh))...)
+
 	case agent.ToolCallResultMsg:
 		if m.streamCh == nil {
 			return m, nil
@@ -2824,7 +2965,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// AskUser 的红色提示在闪烁时也需要持续 tick 驱动重渲染。
 		var c tea.Cmd
 		m.spinner, c = m.spinner.Update(msg)
-		if m.thinking || m.compactingFG || (m.askPending && m.askWarn) {
+		if m.thinking || m.compactingFG || m.goalDrafting || (m.askPending && m.askWarn) {
 			cmds = append(cmds, c)
 		}
 		// thinking 状态下需要重渲染让 spinner 帧切换可见
@@ -3102,6 +3243,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.thinking = false
 		m.compactingInTurn = false // 兜底:轮内压缩的复位消息可能没送到(中断/错误)
 		m.runningTools = nil
+		m.goalChecking = false
 		m.streamCh = nil
 		m.cancelAgent = nil
 		m.turnElapsed = time.Since(m.turnStartedAt)
@@ -3173,6 +3315,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.thinking = false
 		m.compactingInTurn = false // 兜底:轮内压缩的复位消息可能没送到(中断/错误)
 		m.runningTools = nil
+		m.goalChecking = false
 		m.retryNotice = "" // 重试耗尽/不可重试,落到这里报错,清掉重试提示
 		m.streamCh = nil
 		m.cancelAgent = nil
@@ -3619,6 +3762,9 @@ func (m *model) handleSlashCommand(input string) tea.Cmd {
 	}
 	if strings.HasPrefix(cmd, "/working-mode") { // 带参数(kp/openspec/sp)
 		return m.handleWorkingModeCommand(cmd)
+	}
+	if strings.HasPrefix(cmd, "/goal") { // 带参数(目标 -- 判据 -- 约束),传原文别被小写化
+		return m.handleGoalCommand(input)
 	}
 	// 两组分开维护:-pro 管"升级 pro",-flash 管"维持 flash"。
 	// 命令名带完整后缀,彼此不互为前缀 —— 别再退回 "/router-add" 这种短前缀,
@@ -4385,6 +4531,7 @@ func (m *model) startWorkflowTurn(rawInput, name string, args any) tea.Cmd {
 	m.turnOutputChars = 0
 	m.turnToolCalls = 0
 	m.runningTools = nil
+	m.goalChecking = false
 
 	workspace, _ := os.Getwd()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -4671,4 +4818,218 @@ func (m *model) activeToolLabel() string {
 	default:
 		return fmt.Sprintf("%s +%d", m.runningTools[0].Name, n-1)
 	}
+}
+
+// handleGoalCommand 处理 /goal:
+//
+//	/goal                → 展示当前目标与判据
+//	/goal clear          → 清除目标
+//	/goal <目标> -- <判据…> [-- <约束…>]  → 设定
+//
+// 传入的是**原文**(不是小写化后的 cmd):目标文本、判据、命令都大小写敏感
+// (`go test ./...` 小写化没事,但路径 / 标识符 / 中文混排里一律不该动)。
+func (m *model) handleGoalCommand(input string) tea.Cmd {
+	arg := strings.TrimSpace(input)
+	if i := strings.IndexAny(arg, " \t"); i >= 0 {
+		arg = strings.TrimSpace(arg[i:])
+	} else {
+		arg = ""
+	}
+
+	// 中文界面下用户会敲「/goal 清除」。不认的话那三个字会被当成新目标送去起草判据 ——
+	// 想清除却设了个叫"清除"的目标,是最糟的一种误解。
+	switch strings.ToLower(strings.TrimSpace(arg)) {
+	case "clear", "off", "none", "清除", "取消", "关闭":
+		return m.applyGoal(nil)
+	}
+
+	// 无参 → 看板:当前目标 + 判据 + 约束。
+	if arg == "" {
+		if g := agent.CurrentGoal(); g != nil {
+			m.noticeChat(renderGoalBoard(g))
+		} else {
+			m.noticeChat(T("goal.none") + "\n\n" + T("goal.usage"))
+		}
+		return nil
+	}
+
+	g, err := agent.ParseGoalArg(arg)
+	if err != nil {
+		// 只给了目标、没给判据 → 派只读子 agent 看着仓库起草一版,回填输入框让用户确认。
+		// 其它解析错误(目标为空 / 过长)没有这个二义性,直接报错。
+		if errors.Is(err, agent.ErrGoalNeedsCriteria) {
+			return m.startGoalDraft(arg, err)
+		}
+		m.noticeChat("⚠ " + err.Error())
+		return nil
+	}
+	return m.applyGoal(g)
+}
+
+// startGoalDraft 启动"按目标起草判据"的后台任务,起草完**直接生效**。
+//
+// 判据仍会在回显里完整列出(applyGoal → renderGoalBoard),但那是告知,不是确认关卡 ——
+// 要改就再发一条 /goal,不插一道"请确认"打断心流。
+//
+// 兜底靠熔断而不是靠人工预审:起草的命令万一在本仓库跑不起来,核对会判该判据未达成,
+// 连续两轮未达成集合不变即触发原地打转熔断(goalMaxStall),最多白跑两轮就会停下来报原因。
+//
+// parseErr 是原始的"缺判据"错误,起草失败时原样展示(里面有用法说明)。
+func (m *model) startGoalDraft(arg string, parseErr error) tea.Cmd {
+	if m.streaming || m.goalDrafting {
+		m.noticeChat(T("goal.draft_busy"))
+		return nil
+	}
+	// 目标文本 = 分隔符之前那段(用户可能写了 " -- " 但判据全空,此时也走起草)。
+	goalText := strings.TrimSpace(agent.GoalTextOf(arg))
+	if goalText == "" {
+		m.noticeChat("⚠ " + parseErr.Error())
+		return nil
+	}
+	// 不往对话里写"起草中…":输入框上方的目标行 + 状态行 spinner 已经在表达进行中,
+	// 再打一行是同一件事说三遍。短命的进度本来就该在状态区,不该沉淀进 scrollback。
+	m.goalDrafting = true
+	m.goalDraftText = goalText // 让目标行立刻亮起来,不等起草结束
+	// 浏览器端同理:推一条 drafting 态目标,否则表单一关就是几十秒的空白。
+	m.broadcast(web.Event{Kind: "goal", Goal: &web.GoalView{Text: goalText, Drafting: true}})
+	models, workspace, catalog := m.models, m.workspace, m.skillCatalog
+	return tea.Batch(func() tea.Msg {
+		criteria, err := agent.DraftCriteria(context.Background(), models, goalText, workspace, catalog)
+		return goalDraftMsg{goalText: goalText, criteria: criteria, err: err, parseErr: parseErr}
+	}, m.spinner.Tick)
+}
+
+// applyGoal 是设定 / 清除目标的**唯一**落地路径:更新快照 → 存盘 → 推 web → 回显 → 开跑。
+// TUI 的 /goal 和 web 的 /api/goal 都走它,保证两个入口的副作用完全一致
+// (少做任何一步的表现都很隐蔽:不存盘=重启丢、不推 web=浏览器看板不动、不回显=用户以为没生效)。
+//
+// 最后那步「开跑」是设定路径独有的:**下目标就是下任务**,不该再等用户补一句"开始"。
+// 目标本身只进 system prompt,而 system prompt 不会自己触发一轮对话 —— 判据核对挂在
+// llm.go 的 len(toolCalls)==0 分支上,没有对话轮就没有核对,目标会一直静静躺着什么都不发生。
+// 所以这里直接用目标正文发起一轮,与用户自己把目标打进输入框回车完全等价。
+//
+// 刻意**只在显式设定时开跑**:启动 / 切会话的恢复走 restoreGoalFrom(不经本函数),
+// 那条路必须保持"只恢复、不自动干活"——开着终端自己接着跑太吓人。
+func (m *model) applyGoal(g *agent.Goal) tea.Cmd {
+	if g == nil {
+		agent.ClearGoal()
+	} else {
+		agent.SetGoal(g)
+	}
+	// 进度是**上一个目标**的,必须跟着清 —— 否则刚设的新目标会顶着旧目标的 (1/3)。
+	m.goalMet, m.goalTotal = 0, 0
+	m.persistGoal()
+	m.broadcastGoal()
+	if g == nil {
+		m.noticeChat(T("goal.cleared"))
+		return nil
+	}
+	// 先开跑、后回显。顺序要紧:submitUserInput 会把目标正文作为 user 气泡写进对话区,
+	// 回显写在前面的话,scrollback 读下来是「◆ 目标已设定」→「你说:<目标>」—— 确认跑到了
+	// 被确认的那句话前面。先气泡后确认才是正常的对话顺序。
+	//
+	// 同 /ultracode:在 *model 方法里借 submitUserInput(值接收者)发起一轮,回写自身。
+	// 流式中它会自动排队,不会并发开第二条 stream。
+	nm, cmd := m.submitUserInput(g.Text)
+	*m = nm
+	// 只回一行。判据全文不在这里展开 —— 输入框上方有常驻目标行,想看明细 `/goal` 一下就有,
+	// 把整块看板打进 scrollback 纯属占地方(而且每设一次目标就占一屏)。
+	m.noticeChat(fmt.Sprintf(T("goal.set"), len(g.Criteria)))
+	return cmd
+}
+
+// noticeChat 把一条系统提示同时写进 TUI 对话区**和**浏览器对话流。
+//
+// appendChat 只管 TUI —— 本地斜杠命令的回显 / 报错因此在 web 端完全看不见(用户在浏览器里
+// 输入一条参数写错的 /goal,会得到彻底的静默失败)。凡是"命令执行结果"性质的提示都该走这里。
+func (m *model) noticeChat(text string) {
+	// 走 System 而非 assistant:这是 deepx 自己的提示,不是模型说的话。色条也因此和
+	// GoalDoneMsg / GoalAbortMsg 那几条(kindSystem)一致 —— 同一族消息两种颜色很怪。
+	// kindSystem 和 kindAssistant 的渲染路径相同(只有 user 走气泡),markdown 照常生效。
+	m.appendChat("System", text)
+	m.broadcast(web.Event{Kind: "notice", Text: text})
+}
+
+// broadcastGoal 把当前目标推给 web 端。
+//
+// /goal 是 TUI 本地命令,不经 agent 的消息通道,所以不会被 ToWebEvent 捕获 ——
+// 必须在这里显式广播(同 review_request / ask_request 的做法)。
+func (m model) broadcastGoal() {
+	g := agent.CurrentGoal()
+	if g == nil {
+		m.broadcast(web.Event{Kind: "goal"}) // 空 Goal = 清除
+		return
+	}
+	view := &web.GoalView{
+		Text:        g.Text,
+		Constraints: append([]string(nil), g.Constraints...),
+		TurnLimit:   g.TurnLimit(),
+	}
+	for _, c := range g.Criteria {
+		view.Criteria = append(view.Criteria, c.Text)
+	}
+	m.broadcast(web.Event{Kind: "goal", Goal: view})
+}
+
+// restoreGoalFrom 从会话的 state.json 恢复 /goal 目标;没有则清空。
+//
+// 启动、/new、切会话三条路径都走它 —— 目标是**按会话**的,切过去必须跟着换,
+// 否则上一条会话的目标会钉在新会话的 system prompt 里,而且会真的拦着它收尾。
+//
+// 刻意**只恢复、不自动开跑**:目标被重新钉进 system prompt,但循环要等用户下一条消息
+// 才会动。开着终端自己接着干活太吓人,也不符合"用户没说话就不该有动作"。
+func restoreGoalFrom(sess *session.Manager) {
+	agent.ClearGoal()
+	if sess == nil {
+		return
+	}
+	raw := sess.LoadGoal()
+	if raw == "" {
+		return
+	}
+	var g agent.Goal
+	if err := json.Unmarshal([]byte(raw), &g); err != nil || strings.TrimSpace(g.Text) == "" {
+		return
+	}
+	agent.SetGoal(&g)
+}
+
+// persistGoal 把当前目标存进本会话的 state.json(无目标则存空串 = 清除)。
+// 在每次目标变化后调用:/goal 设定/清除、达成自动清除、熔断中止。
+//
+// 走 state.json 而非单独的 gob 文件:目标是"小块按会话状态",与 WorkingMode / ModelPin
+// 同类。不做错误处理 —— 持久化失败最多是重启后目标丢了,不该阻断交互(同 history.gob)。
+func (m *model) persistGoal() {
+	if m.session == nil {
+		return
+	}
+	g := agent.CurrentGoal()
+	if g == nil {
+		m.session.SaveGoal("")
+		return
+	}
+	b, err := json.Marshal(g)
+	if err != nil {
+		return
+	}
+	m.session.SaveGoal(string(b))
+}
+
+// renderGoalBoard 渲染目标看板(markdown,走正常的 assistant 段渲染)。
+func renderGoalBoard(g *agent.Goal) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "**%s** · %s\n", g.Text, fmt.Sprintf(T("goal.board_meta"), len(g.Criteria), g.TurnLimit()))
+	for i, c := range g.Criteria {
+		if c.Verify != "" {
+			fmt.Fprintf(&b, "%d. `%s`\n", i+1, c.Verify)
+		} else {
+			fmt.Fprintf(&b, "%d. %s\n", i+1, c.Text)
+		}
+	}
+	// 约束加 ⛔ 前缀。判据和约束的语义是反的(一个"要达成"、一个"不许做"),
+	// 直接拿 "- " 接在有序列表后面,看上去就是判据列表的第三项。
+	for _, c := range g.Constraints {
+		fmt.Fprintf(&b, "- ⛔ %s\n", c)
+	}
+	return strings.TrimRight(b.String(), "\n")
 }

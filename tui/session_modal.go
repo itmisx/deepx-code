@@ -93,6 +93,8 @@ func (m *model) loadCurrentConversation() {
 	if m.session != nil {
 		m.workingMode = agent.NormalizeWorkingMode(m.session.LoadWorkingMode()) // 切会话同步工作模式
 		m.restoreModelPin(m.session.LoadModelPin())                             // 切会话同步 /model 锁定(issue #43)
+		restoreGoalFrom(m.session)                                              // 切会话同步 /goal 目标(按会话,别把上一条的目标带过来)
+		m.goalMet, m.goalTotal = 0, 0                                           // 进度属于上一条会话,别带过来
 		m.summary = m.session.LoadSummary()
 		var gobHistory []agent.ChatMessage
 		if err := m.session.LoadGob("history.gob", &gobHistory); err == nil && len(gobHistory) > 0 {

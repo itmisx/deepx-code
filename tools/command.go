@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -229,4 +230,65 @@ func isAutoBackgroundAllowed(command string) bool {
 		}
 	}
 	return s[:end] != "sleep"
+}
+
+// RunCommandSync 同步把命令跑到底,只回答一件事:**退出码是多少、输出是什么**。
+//
+// 与 RunCommand 的关键差别:**不 auto-background**。RunCommand 是给模型用的 ——
+// 超 autoBackgroundBudget(15s)还没退出就切后台返回句柄,让模型别干等;而
+// backgroundHandoffResult 的 Success 是 **true**(切后台本身是成功的)。
+//
+// 这对"按退出码判定"的调用方是致命的:/goal 的验证判据一度直接复用 RunCommand,
+// 于是任何跑超过 15 秒的命令都在 15 秒时拿到 Success=true —— 实测
+// `python3 -c 'time.sleep(20)'; exit 1` 被判成「退出码 0」。本仓库 `go test ./... -race`
+// 要 170 秒,也就是说那条判据**永远通过**,确定性门禁形同虚设。
+//
+// 另外它响应 ctx:取消即杀整个进程组。RunCommand 拿不到 ctx(Executor 签名是
+// map[string]any → ToolResult),所以要等命令或 timeout 自己结束。
+func RunCommandSync(ctx context.Context, command, cwd string, timeoutSec int) ToolResult {
+	if strings.TrimSpace(command) == "" {
+		return ToolResult{Output: "错误: command 参数为空", Success: false}
+	}
+	// 沙箱预检:与 RunCommand 同一道策略,别让这条旁路绕开它。
+	if err := SandboxCheck(command); err != nil {
+		return ToolResult{Output: "🛡️ " + err.Error(), Success: false}
+	}
+	if timeoutSec <= 0 {
+		timeoutSec = 60
+	}
+	cmd, err := sandboxCmd(command, cwd)
+	if err != nil {
+		return ToolResult{Output: "🛡️ 沙箱启动失败: " + err.Error(), Success: false}
+	}
+	setPgid(cmd) // 进程组化:超时 / 取消时能整族杀,不留孤儿
+	buf := &lockedBuffer{}
+	readerDone, err := startWithPipe(cmd, buf)
+	if err != nil {
+		return ToolResult{Output: fmt.Sprintf("启动失败: %v", err), Success: false}
+	}
+	waitErrCh := make(chan error, 1)
+	go func() { waitErrCh <- cmd.Wait() }()
+
+	timer := time.NewTimer(time.Duration(timeoutSec) * time.Second)
+	defer timer.Stop()
+
+	// 杀掉并回收:两条异常路径共用。必须等 waitErrCh,否则上面那个 goroutine 泄漏。
+	stop := func(note string) ToolResult {
+		_ = killProc(cmd)
+		<-waitErrCh
+		return ToolResult{Output: buf.drain() + note, Success: false}
+	}
+	select {
+	case werr := <-waitErrCh:
+		// 进程退出后再给管道一点时间收尾,抓全残余输出(同 finishOrAdopt 的理由)。
+		select {
+		case <-readerDone:
+		case <-time.After(readerDrainGrace):
+		}
+		return formatForegroundResult(buf.drain(), werr)
+	case <-timer.C:
+		return stop(fmt.Sprintf("\n超时(%ds)", timeoutSec))
+	case <-ctx.Done():
+		return stop("\n已中断")
+	}
 }

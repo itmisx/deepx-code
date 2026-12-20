@@ -63,6 +63,11 @@ type Snapshot struct {
 	AskQuestions  []agent.AskQuestion `json:"askQuestions"` // 非空 = 有待答选择题
 	Queued        []string            `json:"queued"`       // 流式/压缩中排队待发送的消息原文,展示在输入框上方
 
+	// Goal 是 /goal 当前目标与核对进度;nil = 没设定目标。
+	// 不随开轮清空(与 Plan/ToolCalls 不同):目标是**跨轮**的,它的存在正是为了
+	// 在多轮之间保持不变 —— 开轮清掉就等于每轮都忘了目标。
+	Goal *GoalView `json:"goal,omitempty"`
+
 	// ShowThinking 是 /thinking 偏好,与 TUI 的 meta.ShowThinking 同步。打开时模型思考
 	// (reasoning_content)会作为 role=="thinking" 的消息内联进 Messages(排在其后的回复之前)。
 	ShowThinking bool `json:"showThinking,omitempty"`
@@ -76,6 +81,29 @@ type Snapshot struct {
 	CodeGraph   string        `json:"codegraph"`   // 代码图谱状态 token
 	Balance     string        `json:"balance"`     // 账户剩余余额展示串(如 "¥110.00");"" 未探到,"-" 不支持
 	Sessions    []SessionInfo `json:"sessions"`
+}
+
+// GoalView 是发往前端的 /goal 状态。
+//
+// Criteria 只带判据原文,不带每条的达成状态:核对是整批出结果的(见 agent.judgeGoal),
+// 前端要的是"几/几 + 哪几条没过",逐条状态由 Unmet 给,省得维护两份会漂移的状态。
+type GoalView struct {
+	Text        string   `json:"text"`
+	Criteria    []string `json:"criteria"`
+	Constraints []string `json:"constraints,omitempty"`
+	TurnLimit   int      `json:"turnLimit"`
+	// Checking=true 表示判据核对正在进行(裁判要跑验证命令,可能几十秒 —— 没有这个
+	// 标志前端会显示成"卡住了")。
+	Checking bool `json:"checking"`
+	// Drafting=true 表示判据还在起草(只给了目标、没给判据时要派子 agent 翻仓库,
+	// 几秒到几十秒)。此时 Criteria 为空 —— 没有这个标志,浏览器端从提交表单到目标出现
+	// 之间什么都不显示,体感就是"按了没反应"(终端侧同一个问题已由 goalDraftText 修掉)。
+	Drafting bool `json:"drafting,omitempty"`
+	// Met/Total 是上次核对的结果;Total=0 表示还没核对过。
+	Met   int `json:"met"`
+	Total int `json:"total"`
+	// Unmet 是上次核对里未达成的判据序号(1-based)。
+	Unmet []int `json:"unmet,omitempty"`
 }
 
 const clientBufferSize = 512
@@ -201,6 +229,15 @@ func (h *Hub) copySnapshotLocked() Snapshot {
 	s.Step = append([]PlanNode(nil), h.snap.Step...)
 	s.ToolCalls = append([]ToolCallView(nil), h.snap.ToolCalls...)
 	s.Sessions = append([]SessionInfo(nil), h.snap.Sessions...)
+	if h.snap.Goal != nil {
+		// 深拷:apply 会就地改 Goal 上的进度字段(Checking/Met/Unmet),共享指针会让
+		// 已拿到快照的客户端在序列化时读到正在被改的值 —— 同上面几个切片深拷的理由。
+		g := *h.snap.Goal
+		g.Criteria = append([]string(nil), h.snap.Goal.Criteria...)
+		g.Constraints = append([]string(nil), h.snap.Goal.Constraints...)
+		g.Unmet = append([]int(nil), h.snap.Goal.Unmet...)
+		s.Goal = &g
+	}
 	if h.snap.Usage != nil {
 		u := *h.snap.Usage
 		s.Usage = &u
@@ -315,6 +352,28 @@ func (h *Hub) apply(ev Event) Event {
 					setToolStatus(&m.Status, &m.Output, ev)
 					break
 				}
+			}
+		}
+
+	case "notice":
+		// 服务端系统提示(命令用法 / 参数错误 / 目标已达成等)内联进对话流。
+		// 单开一个 kind 而不是复用 "error":error 会把 streaming 置 false、状态切 error,
+		// 那是"本轮失败"的语义,而提示只是提示。
+		h.snap.Messages = append(h.snap.Messages, Message{Role: "notice", Content: ev.Text})
+		h.openAssistant = -1
+		h.openThinking = -1
+
+	case "goal":
+		// ev.Goal 为 nil = 目标被清除(设定成功 / 达成 / 熔断都会推一条)。
+		h.snap.Goal = ev.Goal
+
+	case "goal_check":
+		// 核对状态只更新 Goal 上的进度字段,不动目标本体 —— 目标是静态的,进度是动态的,
+		// 混在一起会让"目标变了"和"进度变了"分不开(与 agent 侧 system prompt / nudge 的切分一致)。
+		if h.snap.Goal != nil {
+			h.snap.Goal.Checking = ev.GoalChecking
+			if !ev.GoalChecking {
+				h.snap.Goal.Met, h.snap.Goal.Total, h.snap.Goal.Unmet = ev.GoalMet, ev.GoalTotal, ev.GoalUnmet
 			}
 		}
 

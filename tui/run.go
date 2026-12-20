@@ -52,6 +52,9 @@ func Run(models agent.ModelConfig, needsSetup bool, version string) error {
 	if srv != nil {
 		// 浏览器输入 / review 确认 → program.Send 注入,走和终端完全相同的 Update 逻辑。
 		srv.OnInput = func(text string) { p.Send(webInputMsg{text: text}) }
+		srv.OnSetGoal = func(text string, criteria, constraints []string) {
+			p.Send(webSetGoalMsg{text: text, criteria: criteria, constraints: constraints})
+		}
 		srv.OnReview = func(approve bool) { p.Send(webReviewMsg{approve: approve}) }
 		srv.OnAskAnswer = func(answer string) { p.Send(webAskAnswerMsg{answer: answer}) }
 		srv.OnInterrupt = func() { p.Send(webInterruptMsg{}) }

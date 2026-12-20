@@ -38,6 +38,15 @@ const I18N = {
     'done.tools': '次工具调用',
     welcome: '你好,我是 deepx-code 👋 描述你的需求,我来帮你读代码、改代码、跑命令。可用 @ 引用工作区文件,Enter 发送。',
     'act.compact': '压缩会话',
+    'act.goal': '目标',
+    'goal.text': '目标:要干成什么',
+    'goal.criteria': '达成判据(一行一条;以 ! 开头 = 验证命令,退出码 0 即达成)',
+    'goal.criteriaHint': '!go test ./... -race\n三条路径都改了',
+    'goal.criteriaAuto': '留空则按目标自动起草一版并直接生效(起草要翻一遍仓库,需要几秒到几十秒)',
+    'goal.constraints': '约束(一行一条,可留空)',
+    'goal.constraintsHint': '不许删测试或改断言',
+    'goal.submit': '设定目标',
+    'goal.clear': '清除目标',
     'act.mcp': 'MCP 管理',
     'act.skill': 'Skill 管理',
     'mgr.none': '暂无',
@@ -71,6 +80,10 @@ const I18N = {
     'pane.hide_status': '收起状态栏',
     'pane.show_status': '展开状态栏',
     'panel.todo': '待办',
+    'panel.goal': '目标',
+    'panel.goalChecking': '核对判据中',
+    'panel.goalDrafting': '起草判据中',
+    'panel.goalConstraints': '约束',
     'panel.plan': '计划',
     'panel.tools': '工具调用',
     'label.used': '占用',
@@ -129,6 +142,15 @@ const I18N = {
     'done.tools': 'tool calls',
     welcome: "Hi, I'm deepx-code 👋 Tell me what you need — I'll read, edit and run code for you. Use @ to reference workspace files, Enter to send.",
     'act.compact': 'Compact',
+    'act.goal': 'Goal',
+    'goal.text': 'Goal: what should be achieved',
+    'goal.criteria': 'Completion criteria (one per line; a leading ! means a verification command — met when it exits 0)',
+    'goal.criteriaHint': '!go test ./... -race\nall three paths updated',
+    'goal.criteriaAuto': 'Leave empty to auto-draft criteria from the goal and apply them directly (takes a few seconds — it scans the repo).',
+    'goal.constraints': 'Constraints (one per line, optional)',
+    'goal.constraintsHint': 'do not delete tests or weaken assertions',
+    'goal.submit': 'Set goal',
+    'goal.clear': 'Clear goal',
     'act.mcp': 'MCP',
     'act.skill': 'Skills',
     'mgr.none': 'None',
@@ -162,6 +184,10 @@ const I18N = {
     'pane.hide_status': 'Collapse status',
     'pane.show_status': 'Expand status',
     'panel.todo': 'Todo',
+    'panel.goal': 'Goal',
+    'panel.goalChecking': 'checking criteria',
+    'panel.goalDrafting': 'drafting criteria',
+    'panel.goalConstraints': 'Constraints',
     'panel.plan': 'Plan',
     'panel.tools': 'Tool Calls',
     'label.used': 'Used',
@@ -202,6 +228,14 @@ createApp({
       messages: [],
       plan: [],
       step: [],
+      // /goal 当前目标;null = 没设定。与 plan/step 不同,它**不随开轮清空** ——
+      // 目标是跨轮的,它存在的意义就是在多轮之间保持不变。
+      goal: null,
+      goalShow: false,
+      // 判据 / 约束在表单里是「一行一条」的多行文本,提交时按换行切成数组。
+      // 刻意不让用户在一个输入框里敲 " -- "/";" 分隔的命令语法:那是 TUI 的输入方式,
+      // 浏览器有现成的多行控件,没必要把分隔符的转义问题引进来。
+      goalForm: { text: '', criteria: '', constraints: '' },
       toolCalls: [],
       usage: null,
       streaming: false,
@@ -311,6 +345,12 @@ createApp({
     },
     planDone(list) {
       return (list || []).filter((p) => p.status === 'done').length;
+    },
+    // goalCritStatus 把判据序号映射成 planIcon 认的状态值,复用计划项那套图标/样式。
+    // total=0 = 还没核对过 → pending(空框),而不是假装"未达成"(✗ 会误导成已经失败过)。
+    goalCritStatus(n) {
+      if (!this.goal || !this.goal.total) return 'pending';
+      return (this.goal.unmet || []).includes(n) ? 'failed' : 'done';
     },
     toolIcon(s) {
       return { done: '✓', running: '▶', failed: '✗' }[s] || '·';
@@ -566,6 +606,34 @@ createApp({
       if (this.streaming) return;
       await this.post('/api/compact');
     },
+    // 打开目标弹窗:已有目标时回填,便于在原目标上改(而不是从头敲一遍)。
+    openGoal() {
+      const g = this.goal;
+      this.goalForm = g
+        ? { text: g.text || '', criteria: (g.criteria || []).join('\n'), constraints: (g.constraints || []).join('\n') }
+        : { text: '', criteria: '', constraints: '' };
+      this.goalShow = true;
+    },
+    // splitLines 把多行文本切成「一行一条」的数组,去空行。
+    splitLines(s) {
+      return (s || '').split('\n').map((x) => x.trim()).filter(Boolean);
+    },
+    async submitGoal() {
+      const text = (this.goalForm.text || '').trim();
+      if (!text) return;
+      const criteria = this.splitLines(this.goalForm.criteria);
+      await this.post('/api/goal', {
+        text,
+        criteria,
+        constraints: this.splitLines(this.goalForm.constraints),
+      });
+      // 判据留空 = 请服务端按目标起草一版(起草完直接生效,结果在对话流的回显里)。
+      this.goalShow = false;
+    },
+    async clearGoal() {
+      await this.post('/api/goal', { text: '' }); // 空 text = 清除
+      this.goalShow = false;
+    },
     async openMcp() { this.mcpShow = true; await this.loadMcp(); },
     async loadMcp() {
       try { const r = await fetch('/api/mcp-list'); this.mcpList = (await r.json()) || []; }
@@ -681,6 +749,7 @@ createApp({
       this.messages = s.messages || [];
       this.plan = s.plan || [];
       this.step = s.step || [];
+      this.goal = s.goal || null;
       this.toolCalls = s.toolCalls || [];
       this.usage = s.usage || null;
       this.streaming = !!s.streaming;
@@ -791,6 +860,27 @@ createApp({
           }
           break;
         }
+        case 'notice':
+          // 服务端系统提示(命令回显 / 参数错误)。单独的 role,不占 deepx 的气泡。
+          this.messages.push({ role: 'notice', content: ev.text || '' });
+          this.openIdx = -1;
+          this.openThinkingIdx = -1;
+          break;
+        case 'goal':
+          // goalView 为空 = 目标被清除(达成 / 熔断 / 手动 clear)
+          this.goal = ev.goalView || null;
+          break;
+        case 'goal_check':
+          // 只动进度字段,不动目标本体(与后端 hub.apply 同构)
+          if (this.goal) {
+            this.goal.checking = !!ev.goalChecking;
+            if (!ev.goalChecking) {
+              this.goal.met = ev.goalMet || 0;
+              this.goal.total = ev.goalTotal || 0;
+              this.goal.unmet = ev.goalUnmet || [];
+            }
+          }
+          break;
         case 'model_switch':
           if (ev.role) this.models.activeRole = ev.role;
           break;

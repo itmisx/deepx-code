@@ -60,6 +60,7 @@
         </div>
         <!-- 左栏底部操作:压缩会话 / MCP 管理 / Skill 管理 -->
         <div class="pane-actions">
+          <button :disabled="streaming" @click="openGoal">◆ {{ t('act.goal') }}</button>
           <button :disabled="streaming" @click="compact">🗜 {{ t('act.compact') }}</button>
           <button @click="openMcp">🔌 {{ t('act.mcp') }}</button>
           <button @click="openSkill">🧩 {{ t('act.skill') }}</button>
@@ -110,6 +111,10 @@
             <template v-else-if="m.role === 'ask-record'">
               <div class="bubble ask-record md" v-html="render(m.content)"></div>
             </template>
+            <!-- 系统提示(命令回显 / 参数错误 / 目标已达成):弱化显示,不占 deepx 的角色名 -->
+            <template v-else-if="m.role === 'notice'">
+              <div class="bubble ask-record md" v-html="render(m.content)"></div>
+            </template>
             <!-- assistant:仅当有实际内容时才出气泡,空消息不渲染空卡片 -->
             <template v-else-if="m.content && m.content.trim()">
               <div class="role">deepx</div>
@@ -119,6 +124,27 @@
           <div v-if="thinking" class="msg assistant">
             <div class="role">deepx</div>
             <div class="bubble typing"><span></span><span></span><span></span></div>
+          </div>
+          <!-- /goal 目标看板:未达成的判据高亮。不随开轮清空,整个会话常驻。 -->
+          <div v-if="goal" class="chat-plan">
+            <div class="chat-plan-group">
+              <div class="chat-plan-title">
+                ◆ {{ t('panel.goal') }}
+                <span v-if="goal.drafting">· {{ t('panel.goalDrafting') }}</span>
+                <span v-else-if="goal.checking">· {{ t('panel.goalChecking') }}</span>
+                <span v-else-if="goal.total">· {{ goal.met }}/{{ goal.total }}</span>
+                <span v-else-if="goal.criteria && goal.criteria.length">· 0/{{ goal.criteria.length }}</span>
+              </div>
+              <div class="plan-title">{{ goal.text }}</div>
+              <div v-for="(c, i) in goal.criteria" :key="i" class="plan-item"
+                   :class="goalCritStatus(i + 1)">
+                <span class="box">{{ planIcon(goalCritStatus(i + 1)) }}</span>
+                <div class="plan-body"><div class="plan-title">{{ c }}</div></div>
+              </div>
+              <div v-if="goal.constraints && goal.constraints.length" class="plan-sum">
+                {{ t('panel.goalConstraints') }}: {{ goal.constraints.join('; ') }}
+              </div>
+            </div>
           </div>
           <!-- 实时活动清单(像 TUI:对话区底部的 todo / 计划,随状态实时勾选) -->
           <div v-if="plan.length || step.length" class="chat-plan">
@@ -320,6 +346,27 @@
     </div>
 
     <!-- MCP 管理弹层 -->
+    <!-- /goal 设定弹窗。判据/约束各一行一条,前端不拼 " -- "/";" 语法 ——
+         判据里本来就可能含这些字符(如 awk -F';'),拼成文本再解析必踩转义。 -->
+    <div v-if="goalShow" class="review-mask" @click.self="goalShow=false">
+      <div class="review-box mgr-box">
+        <div class="review-title">◆ {{ t('act.goal') }}</div>
+        <div class="mgr-add">
+          <input v-model="goalForm.text" :placeholder="t('goal.text')">
+          <div class="mgr-add-title">{{ t('goal.criteria') }}</div>
+          <div class="mgr-detail">{{ t('goal.criteriaAuto') }}</div>
+          <textarea v-model="goalForm.criteria" rows="4" :placeholder="t('goal.criteriaHint')"></textarea>
+          <div class="mgr-add-title">{{ t('goal.constraints') }}</div>
+          <textarea v-model="goalForm.constraints" rows="2" :placeholder="t('goal.constraintsHint')"></textarea>
+          <button class="approve" @click="submitGoal">{{ t('goal.submit') }}</button>
+          <button v-if="goal" class="mgr-del" @click="clearGoal">{{ t('goal.clear') }}</button>
+        </div>
+        <div class="review-actions">
+          <button @click="goalShow=false">{{ t('mgr.close') }}</button>
+        </div>
+      </div>
+    </div>
+
     <div v-if="mcpShow" class="review-mask" @click.self="mcpShow=false">
       <div class="review-box mgr-box">
         <div class="review-title">🔌 {{ t('act.mcp') }}</div>

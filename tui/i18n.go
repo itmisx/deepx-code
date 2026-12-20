@@ -2,6 +2,8 @@ package tui
 
 import (
 	"sync/atomic"
+
+	"deepx/agent"
 )
 
 // Lang 是支持的语言枚举。当前只有中英两档。
@@ -17,7 +19,9 @@ const (
 var currentLang atomic.Value
 
 func init() {
-	currentLang.Store(loadLangFromDisk())
+	l := loadLangFromDisk()
+	currentLang.Store(l)
+	agent.SetLang(string(l))
 }
 
 // CurrentLang 返回当前语言。
@@ -35,6 +39,7 @@ func SetLang(l Lang) {
 		l = LangZH
 	}
 	currentLang.Store(l)
+	agent.SetLang(string(l)) // agent 侧也有用户可见文案(熔断理由等),两边必须同步
 	metaUpdate(func(m *meta) { m.Lang = string(l) })
 }
 
@@ -128,6 +133,70 @@ var translations = map[string]map[Lang]string{
 	"cmd.lang.desc": {
 		LangZH: "切换语言 / Switch language",
 		LangEN: "Switch language / 切换语言",
+	},
+	"cmd.goal.desc": {
+		LangZH: "设定目标与达成判据,循环推进到达成(/goal 看当前;/goal clear 清除)",
+		LangEN: "Set a goal with completion criteria and keep working until met (/goal to view; /goal clear)",
+	},
+	"goal.usage": {
+		LangZH: "用法:`/goal <目标> -- <判据1>; <判据2> [-- <约束1>; <约束2>]`\n\n" +
+			"判据以 `!` 开头表示**验证命令**(退出码为 0 即达成),这是最可靠的判据形式。\n" +
+			"例:`/goal 并行工具调用落地 -- !go test ./... -race; 三条路径都改了 -- 不许删测试或改断言`\n\n" +
+			"可在目标文本里写「最多 N 轮」限制推进轮数(默认 20 轮)。",
+		LangEN: "Usage: `/goal <goal> -- <criterion1>; <criterion2> [-- <constraint1>; <constraint2>]`\n\n" +
+			"A criterion starting with `!` is a **verification command** (met when it exits 0) — the most reliable form.\n" +
+			"e.g. `/goal land parallel tool calls -- !go test ./... -race; all three paths updated -- do not delete tests`\n\n" +
+			"Write \"stop after N turns\" in the goal text to cap the loop (default 20).",
+	},
+	"goal.board_meta": {
+		LangZH: "%d 条判据 · 上限 %d 轮",
+		LangEN: "%d criteria · max %d turns",
+	},
+	"goal.none": {
+		LangZH: "当前没有设定目标。",
+		LangEN: "No goal is set.",
+	},
+	"goal.cleared": {
+		LangZH: "◆ 目标已清除",
+		LangEN: "◆ Goal cleared",
+	},
+	"goal.set": {
+		LangZH: "◆ 目标已设定 · %d 条判据(`/goal` 查看)",
+		LangEN: "◆ Goal set · %d criteria (`/goal` to view)",
+	},
+	"goal.drafting_short": {
+		LangZH: "起草判据中",
+		LangEN: "drafting criteria",
+	},
+	"goal.draft_failed": {
+		LangZH: "起草判据失败",
+		LangEN: "Failed to draft criteria",
+	},
+	"goal.draft_busy": {
+		LangZH: "正在生成中或已有起草在跑,稍候再试",
+		LangEN: "Busy streaming or already drafting — try again shortly",
+	},
+	"goal.checking": {
+		LangZH: "核对判据中",
+		LangEN: "checking criteria",
+	},
+	// 带验证命令的目标单独一档:命令停不下来(Executor 拿不到 ctx),Esc 最坏要等当前这条
+	// 跑完。说清"在跑命令"比笼统的"核对中"更能解释这段等待。
+	"goal.checking_cmd": {
+		LangZH: "跑验证命令中",
+		LangEN: "running checks",
+	},
+	"goal.continued": {
+		LangZH: "◇ 判据 %d/%d 未达成 · 继续推进",
+		LangEN: "◇ Criteria %d/%d met · continuing",
+	},
+	"goal.achieved": {
+		LangZH: "✓ 目标已达成",
+		LangEN: "✓ Goal achieved",
+	},
+	"goal.judge_failed": {
+		LangZH: "⚠ 判据核对失败(%s)—— 本次放行,未阻拦收尾",
+		LangEN: "⚠ Criteria check failed (%s) — passing through without blocking",
 	},
 	"cmd.compact.desc": {
 		LangZH: "手动压缩会话历史(保留 15%)",
@@ -371,6 +440,7 @@ var translations = map[string]map[Lang]string{
 			"- `/workflow` — 运行已保存的 workflow:`/workflow <名字> [键=值 …]`(运行前确认)\n" +
 			"- `/lang` — 切换语言 (中/英)\n" +
 			"- `/reasoning` — 设置 thinking / reasoning_effort(per-role,空值不发)\n" +
+			"- `/goal` — 设定目标 + 达成判据,循环推进到达成:`/goal <目标> -- <判据1>; <判据2>`(判据以 `!` 开头 = 验证命令)\n" +
 			"- `/compact` — 手动压缩会话历史(保留尾部 15%)\n" +
 			"- `/new` — 开启全新对话(当前对话已保存,可在 /sessions 找回)\n" +
 			"- `/sessions` — 历史对话列表(↑/↓ 选,Enter 切换)\n" +
@@ -408,6 +478,7 @@ var translations = map[string]map[Lang]string{
 			"- `/workflow` — Run a saved workflow: `/workflow <name> [key=value …]` (confirms before running)\n" +
 			"- `/lang` — Switch language (zh/en)\n" +
 			"- `/reasoning` — Set thinking / reasoning_effort (per-role, empty = don't send)\n" +
+			"- `/goal` — Set a goal + completion criteria and keep working until met: `/goal <goal> -- <criterion1>; <criterion2>` (a criterion starting with `!` is a verification command)\n" +
 			"- `/compact` — Manually compact session history (keep last 15%)\n" +
 			"- `/new` — Start a brand-new conversation (current one is saved, see /sessions)\n" +
 			"- `/sessions` — Conversation history (↑/↓ select, Enter switch)\n" +
